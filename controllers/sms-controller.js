@@ -6,7 +6,7 @@ const axios = require('axios')
 const { successResponse, errorResponse } = require('../helpers/response-helper')
 const { createRandomOTP } = require('../helpers/id-helper')
 const { findStaffByPrimaryNumber, findStaffByAccId } = require('../services/staffServices')
-const whatsappApiService = require('../services/whatsappAPI');
+const communicationService = require('../services/communication_services');
 
 
 const sendSmsOtpAPI = async (otp, mobile_number, otpFor) => {
@@ -27,32 +27,41 @@ const sendOtpToReceiver = async (acc_id, country_code, mobile_number, way_type) 
         }
 
         if (way_type === 'whatsapp') {
-            whatsappApiService.sendTemplateMessages({
-                templateName: 'verify_code_1',
-                templateLgCode: 'en_US',
-                components: [
-                    {
-                        "type": "body",
-                        "parameters": [
+
+            await communicationService.sendWhatsappMessage({
+                senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
+                to: { phone_number: `${country_code}${mobile_number}` },
+                type: "template",
+                content: {
+                    template: {
+                        name: "verify_code_1",
+                        language: {
+                            code: "en_US"
+                        },
+                        components: [
                             {
-                                "type": "text",
-                                "text": otp
-                            }
-                        ]
-                    },
-                    {
-                        "type": "button",
-                        "sub_type": "url",
-                        "index": 0,
-                        "parameters": [
+                                "type": "body",
+                                "parameters": [
+                                    {
+                                        "type": "text",
+                                        "text": otp
+                                    }
+                                ]
+                            },
                             {
-                                "type": "text",
-                                "text": otp
+                                "type": "button",
+                                "sub_type": "url",
+                                "index": 0,
+                                "parameters": [
+                                    {
+                                        "type": "text",
+                                        "text": otp
+                                    }
+                                ]
                             }
                         ]
                     }
-                ],
-                recipientWhList: [`${country_code}${mobile_number}`]
+                }
             })
         }
 
@@ -79,32 +88,40 @@ const resendOtpToReceiver = async (acc_id, otp, country_code, mobile_number, way
         }
 
         if (way_type === 'whatsapp') {
-            whatsappApiService.sendTemplateMessages({
-                templateName: 'verify_code_1',
-                templateLgCode: 'en_US',
-                components: [
-                    {
-                        "type": "body",
-                        "parameters": [
+            await communicationService.sendWhatsappMessage({
+                senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
+                to: { phone_number: `${country_code}${mobile_number}` },
+                type: "template",
+                content: {
+                    template: {
+                        name: "verify_code_1",
+                        language: {
+                            code: "en_US"
+                        },
+                        components: [
                             {
-                                "type": "text",
-                                "text": otp
-                            }
-                        ]
-                    },
-                    {
-                        "type": "button",
-                        "sub_type": "url",
-                        "index": 0,
-                        "parameters": [
+                                "type": "body",
+                                "parameters": [
+                                    {
+                                        "type": "text",
+                                        "text": otp
+                                    }
+                                ]
+                            },
                             {
-                                "type": "text",
-                                "text": otp
+                                "type": "button",
+                                "sub_type": "url",
+                                "index": 0,
+                                "parameters": [
+                                    {
+                                        "type": "text",
+                                        "text": otp
+                                    }
+                                ]
                             }
                         ]
                     }
-                ],
-                recipientWhList: [`${country_code}${mobile_number}`]
+                }
             })
         }
 
