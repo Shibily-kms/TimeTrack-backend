@@ -2,7 +2,7 @@ const { YYYYMMDDFormat } = require('../helpers/dateUtils')
 const DeviceLogModel = require('../models/device-logs')
 const StaffAccountModel = require('../models/staff-account')
 const StaffModel = require('../models/staff-model')
-const whatsappApiService = require('./whatsappAPI')
+const communicationService = require('./communication_services')
 
 
 module.exports.findStaffByPrimaryNumber = async (countryCode, mobileNumber) => {
@@ -155,21 +155,29 @@ module.exports.autoWhatsappMessageToStaff = async () => {
             if (new Date(staff?.dob).getDate() === new Date().getDate() &&
                 new Date(staff?.dob).getMonth() === new Date().getMonth()) {
 
-                await whatsappApiService.sendTemplateMessages({
-                    templateName: `staff_hbd_wish_${getRandomNumber || 1}`,
-                    templateLgCode: 'en',
-                    components: [
-                        {
-                            "type": "body",
-                            "parameters": [
+                await communicationService.sendWhatsappMessage({
+                    senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
+                    to: { phone_number: whatsapp_number },
+                    type: "template",
+                    content: {
+                        template: {
+                            name: `staff_hbd_wish_${getRandomNumber || 1}`,
+                            language: {
+                                code: "en"
+                            },
+                            components: [
                                 {
-                                    "type": "text",
-                                    "text": staffName
+                                    "type": "body",
+                                    "parameters": [
+                                        {
+                                            "type": "text",
+                                            "text": staffName
+                                        }
+                                    ]
                                 }
                             ]
                         }
-                    ],
-                    recipientWhList: [whatsapp_number]
+                    }
                 })
             }
 
@@ -178,26 +186,34 @@ module.exports.autoWhatsappMessageToStaff = async () => {
                 new Date(staff?.join_date).getMonth() === new Date().getMonth() &&
                 years > 0) {
 
-                await whatsappApiService.sendTemplateMessages({
-                    templateName: `staff_works_wish_${getRandomNumber || 1}`,
-                    templateLgCode: 'en',
-                    components: [
-                        {
-                            "type": "body",
-                            "parameters": [
+                await communicationService.sendWhatsappMessage({
+                    senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
+                    to: { phone_number: whatsapp_number },
+                    type: "template",
+                    content: {
+                        template: {
+                            name: `staff_works_wish_${getRandomNumber || 1}`,
+                            language: {
+                                code: "en"
+                            },
+                            components: [
                                 {
-                                    "type": "text",
-                                    "text": years === 1 ? years + 'st' : years === 2 ? years + 'nd' :
-                                        years === 3 ? years + 'rd' : years + "th"
-                                },
-                                {
-                                    "type": "text",
-                                    "text": staffName
+                                    "type": "body",
+                                    "parameters": [
+                                        {
+                                            "type": "text",
+                                            "text": years === 1 ? years + 'st' : years === 2 ? years + 'nd' :
+                                                years === 3 ? years + 'rd' : years + "th"
+                                        },
+                                        {
+                                            "type": "text",
+                                            "text": staffName
+                                        }
+                                    ]
                                 }
                             ]
                         }
-                    ],
-                    recipientWhList: [whatsapp_number]
+                    }
                 })
             }
         })
