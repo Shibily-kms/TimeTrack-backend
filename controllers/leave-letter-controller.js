@@ -4,7 +4,7 @@ const LeaveAppModel = require('../models/leave-letter-model')
 const { successResponse, errorResponse } = require('../helpers/response-helper')
 const { findLastNumber } = require('../helpers/id-helper')
 const { leaveLetterValidation } = require('../helpers/validation-utils');
-const whatsappApiService = require('../services/whatsappAPI');
+const communicationService = require('../services/communication_services');
 const StaffModel = require('../models/staff-model');
 const { leaveDateTextFormate, findLeaveLetterStatus } = require('../helpers/formate-utils');
 const StaffAccountModel = require('../models/staff-account');
@@ -216,33 +216,41 @@ const applyLeave = async (req, res, next) => {
             }
         ])
 
-        await whatsappApiService.sendTemplateMessages({
-            templateName: 'leave_requiest_alert_1',
-            templateLgCode: 'en',
-            components: [
-                {
-                    "type": "body",
-                    "parameters": [
+        await communicationService.sendWhatsappBroadcastMessage({
+            senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
+            broadcastNumbers: proAccounts?.map((pro) => ({ phone_number: `${pro?.whatsapp_number?.country_code}${pro?.whatsapp_number?.number}` })),
+            type: 'template',
+            content: {
+                template: {
+                    name: "leave_requiest_alert_2",
+                    language: {
+                        code: 'en'
+                    },
+                    components: [
                         {
-                            "type": "text",
-                            "text": tokenId
-                        },
-                        {
-                            "type": "text",
-                            "text": `${staffData?.first_name} ${staffData?.last_name}`
-                        },
-                        {
-                            "type": "text",
-                            "text": leaveDateTextFormate(requested_days)
-                        },
-                        {
-                            "type": "text",
-                            "text": `${reason}, ${comment || ''}.`
+                            "type": "body",
+                            "parameters": [
+                                {
+                                    "type": "text",
+                                    "text": tokenId
+                                },
+                                {
+                                    "type": "text",
+                                    "text": `${staffData?.first_name} ${staffData?.last_name}`
+                                },
+                                {
+                                    "type": "text",
+                                    "text": leaveDateTextFormate(requested_days)
+                                },
+                                {
+                                    "type": "text",
+                                    "text": `${reason}${comment ? " : " : ""}${comment || ''}`
+                                }
+                            ]
                         }
                     ]
                 }
-            ],
-            recipientWhList: proAccounts?.map((pro) => `${pro?.whatsapp_number?.country_code}${pro?.whatsapp_number?.number}`)
+            }
         })
 
 
@@ -494,44 +502,41 @@ const approveLeaveApplication = async (req, res, next) => {
         if (staffData?.whatsapp_number?.number) {
             const whatsapp_number = `${staffData?.whatsapp_number?.country_code}${staffData?.whatsapp_number?.number}`
 
-            whatsappApiService.sendTemplateMessages({
-                templateName: 'leave_rq_accept_1',
-                templateLgCode: 'en_US',
-                components: [
-                    {
-                        "type": "header",
-                        "parameters": [
+            await communicationService.sendWhatsappMessage({
+                senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
+                to: { phone_number: whatsapp_number },
+                type: "template",
+                content: {
+                    template: {
+                        name: "leave_rq_accept_1",
+                        language: {
+                            code: "en_US"
+                        },
+                        components: [
                             {
-                                "type": "image",
-                                "image": {
-                                    "link": "https://i.pinimg.com/736x/58/3f/58/583f587fad2b74e9effee9f290fafee4.jpg"
-                                }
-                            }
-                        ]
-                    },
-                    {
-                        "type": "body",
-                        "parameters": [
-                            {
-                                "type": "text",
-                                "text": findLeaveLetterStatus(leaveData?.requested_days, days)
-                            },
-                            {
-                                "type": "text",
-                                "text": leaveData?.token_id
-                            },
-                            {
-                                "type": "text",
-                                "text": findLeaveLetterStatus(leaveData?.requested_days, days)
-                            },
-                            {
-                                "type": "text",
-                                "text": leaveDateTextFormate(days)
+                                "type": "body",
+                                "parameters": [
+                                    {
+                                        "type": "text",
+                                        "text": findLeaveLetterStatus(leaveData?.requested_days, days)
+                                    },
+                                    {
+                                        "type": "text",
+                                        "text": leaveData?.token_id
+                                    },
+                                    {
+                                        "type": "text",
+                                        "text": findLeaveLetterStatus(leaveData?.requested_days, days)
+                                    },
+                                    {
+                                        "type": "text",
+                                        "text": leaveDateTextFormate(days)
+                                    }
+                                ]
                             }
                         ]
                     }
-                ],
-                recipientWhList: [whatsapp_number]
+                }
             })
         }
 
@@ -570,33 +575,31 @@ const rejectLeaveApplication = async (req, res, next) => {
         if (staffData?.whatsapp_number?.number) {
             const whatsapp_number = `${staffData?.whatsapp_number?.country_code}${staffData?.whatsapp_number?.number}`
 
-            whatsappApiService.sendTemplateMessages({
-                templateName: 'leave_rq_reject_1',
-                templateLgCode: 'en',
-                components: [
-                    {
-                        "type": "header",
-                        "parameters": [
+            await communicationService.sendWhatsappMessage({
+                senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
+                to: { phone_number: whatsapp_number },
+                type: "template",
+                content: {
+                    template: {
+                        name: "leave_rq_reject_1",
+                        language: {
+                            code: "en"
+                        },
+                        components: [
                             {
-                                "type": "image",
-                                "image": {
-                                    "link": "https://i.pinimg.com/736x/44/a4/ed/44a4ed2164021818c537319cbda2670f.jpg"
-                                }
-                            }
-                        ]
-                    },
-                    {
-                        "type": "body",
-                        "parameters": [
-                            {
-                                "type": "text",
-                                "text": leaveData?.token_id
+                                "type": "body",
+                                "parameters": [
+                                    {
+                                        "type": "text",
+                                        "text": leaveData?.token_id
+                                    }
+                                ]
                             }
                         ]
                     }
-                ],
-                recipientWhList: [whatsapp_number]
+                }
             })
+
         }
 
 
