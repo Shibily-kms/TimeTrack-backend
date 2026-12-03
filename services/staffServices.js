@@ -3,6 +3,7 @@ const DeviceLogModel = require('../models/device-logs')
 const StaffAccountModel = require('../models/staff-account')
 const StaffModel = require('../models/staff-model')
 const communicationService = require('./communication_services')
+const centralAuthService = require('./central_auth_services')
 
 
 module.exports.findStaffByPrimaryNumber = async (countryCode, mobileNumber) => {
@@ -71,9 +72,35 @@ module.exports.staffDataVerificationStatus = async (acc_id) => {
 
         const staffData = await StaffModel.findOne({ _id: acc_id })
         const accountData = await StaffAccountModel.findOne({ acc_id })
-        const deviceList = await DeviceLogModel.find({ staff_id: acc_id, terminated: { $exists: false } })
+        const linkedWorkerUuid = staffData?.uuid || accountData?.worker_uuid || null
+
+        let centralAuthInfo = null
+        if (linkedWorkerUuid && centralAuthService.isCentralAuthEnabled()) {
+            centralAuthInfo = await centralAuthService.getWorkerAuthDetails(linkedWorkerUuid)
+        }
+
+        const deviceList = !centralAuthInfo
+            ? await DeviceLogModel.find({ staff_id: acc_id, terminated: { $exists: false } })
+            : []
 
         let total = 27, completed = 0, pending = 0, percentage = 0, report = {}
+
+        const resolvedPrimaryVerified =
+            centralAuthInfo?.mobile_verified_at ||
+            accountData?.primary_number?.verified ||
+            null
+
+        const resolvedPasswordUpdated =
+            (centralAuthInfo?.credential_meta?.has_password
+                ? (centralAuthInfo.credential_meta.password_changed_at ||
+                    centralAuthInfo.credential_meta.password_set_at ||
+                    true)
+                : accountData?.last_tp_changed) || null
+
+        const resolvedSessionCount =
+            typeof centralAuthInfo?.active_sessions_count === 'number'
+                ? centralAuthInfo.active_sessions_count
+                : deviceList?.length
 
         const dataObj = {
             first_name: staffData?.first_name || null,
@@ -86,13 +113,13 @@ module.exports.staffDataVerificationStatus = async (acc_id) => {
             district: staffData?.address?.district || null,
             state: staffData?.address?.state || null,
             blood_group: staffData?.blood_group || null,
-            primary_number: accountData?.primary_number?.number || null,
-            pn_verification: accountData?.primary_number?.verified || null,
+            primary_number: centralAuthInfo?.mobile_number || accountData?.primary_number?.number || null,
+            pn_verification: resolvedPrimaryVerified,
             official_number: staffData?.official_number?.number || null,
             on_verification: staffData?.official_number?.verified || null,
             whatsapp_number: staffData?.whatsapp_number?.number || null,
             wn_verification: staffData?.whatsapp_number?.verified || null,
-            email_address: accountData?.email_address?.mail || null,
+            email_address: staffData?.email_address?.mail || accountData?.email_address?.mail || null,
             designation: staffData?.designation || null,
             sid: staffData?.sid || null,
             salary: staffData?.current_salary || null,
@@ -101,8 +128,8 @@ module.exports.staffDataVerificationStatus = async (acc_id) => {
             join_date: staffData?.join_date || null,
             work_mode: staffData?.work_mode || null,
             e_type: staffData?.e_type || null,
-            password_update: accountData?.last_tp_changed || null,
-            number_of_sessions: deviceList?.length,
+            password_update: resolvedPasswordUpdated,
+            number_of_sessions: resolvedSessionCount,
         }
 
         fieldsToValidate.forEach(({ key, error }) => {

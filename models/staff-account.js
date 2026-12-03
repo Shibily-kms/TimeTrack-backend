@@ -11,6 +11,11 @@ const staffSchema = new mongoose.Schema(
             type: String,
             required: true
         },
+        auth_provider: {
+            type: String,
+            enum: ['LEGACY', 'CENTRAL_AUTH'],
+            default: 'CENTRAL_AUTH'
+        },
         primary_number: {
             country_code: {
                 type: String
@@ -46,7 +51,8 @@ const staffSchema = new mongoose.Schema(
         }],
         text_password: {
             type: String,
-            required: true
+            required: false,
+            default: null
         },
         last_tp_changed: {
             type: Date
@@ -89,6 +95,9 @@ const staffSchema = new mongoose.Schema(
     {
         timestamps: true
     })
+
+staffSchema.index({ acc_id: 1 }, { unique: true })
+staffSchema.index({ worker_uuid: 1 }, { unique: true, sparse: true })
 
 const StaffAccountModel = mongoose.model('staff_account', staffSchema)
 module.exports = StaffAccountModel

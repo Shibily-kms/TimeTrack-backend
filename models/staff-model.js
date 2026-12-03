@@ -139,11 +139,21 @@ const staffSchema = new mongoose.Schema(
         },
         blood_group: {
             type: String
+        },
+        email_address: {
+            mail: {
+                type: String
+            },
+            verified: {
+                type: Date
+            }
         }
     },
     {
         timestamps: true
     })
+
+staffSchema.index({ uuid: 1 }, { unique: true })
 
 const StaffModel = mongoose.model('staff_data', staffSchema)
 module.exports = StaffModel

@@ -169,17 +169,26 @@ const sendOtp = async (req, res, next) => {
             return res.status(409).json(errorResponse('Invalid Mobile Number.', 409))
         }
 
+        if (
+            process.env.AUTH_MIGRATION_MODE === 'rs256_only' ||
+            (by_number && accountData._doc.auth_provider === 'CENTRAL_AUTH')
+        ) {
+            return res.status(403).json(
+                errorResponse('Authentication OTPs are managed by Alliance Central Auth', 403)
+            )
+        }
+
         // if send attempt over
         const nowTime = new Date();
         const beforeOneHr = new Date(new Date().setHours(new Date().getHours() - 1))
 
-        if (accountData._doc.otp_v.send_attempt > 2 &&
-            (new Date(accountData._doc.otp_v.otp_createdAt) < nowTime && new Date(accountData._doc.otp_v.otp_createdAt) > beforeOneHr)) {
+        if (accountData._doc.otp_v?.send_attempt > 2 &&
+            (new Date(accountData._doc.otp_v?.otp_createdAt) < nowTime && new Date(accountData._doc.otp_v?.otp_createdAt) > beforeOneHr)) {
             return res.status(409).json(errorResponse('You have exceeded the maximum number of OTP requests. Please try again later.', 409))
         }
 
         // Resend Same OTP
-        if (new Date(accountData._doc.otp_v.otp_createdAt) > beforeOneHr) {
+        if (accountData._doc.otp_v?.password && new Date(accountData._doc.otp_v?.otp_createdAt) > beforeOneHr) {
             await resendOtpToReceiver(accountData._doc.acc_id, accountData._doc.otp_v.password, country_code, mobile_number, way_type)
         }
 
@@ -234,6 +243,15 @@ const verifyOtp = async (req, res, next) => {
             return res.status(409).json(errorResponse('Invalid account ID.', 409))
         }
 
+        if (
+            process.env.AUTH_MIGRATION_MODE === 'rs256_only' ||
+            (by_number && accountData._doc.auth_provider === 'CENTRAL_AUTH')
+        ) {
+            return res.status(403).json(
+                errorResponse('Authentication OTPs are managed by Alliance Central Auth', 403)
+            )
+        }
+
         const nowTime = new Date();
 
         if (accountData) {
@@ -244,12 +262,12 @@ const verifyOtp = async (req, res, next) => {
         }
 
         // is Expired
-        if (new Date(accountData._doc.otp_v.otp_expireAt) < nowTime) {
+        if (!accountData._doc.otp_v?.otp_expireAt || new Date(accountData._doc.otp_v.otp_expireAt) < nowTime) {
             return res.status(409).json(errorResponse('This Otp is expired.', 409))
         }
 
         // Verify Otp
-        if (accountData._doc.otp_v.password !== otp) {
+        if (accountData._doc.otp_v?.password !== otp) {
             return res.status(409).json(errorResponse('The OTP does not match.', 409))
         }
 

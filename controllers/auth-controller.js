@@ -33,6 +33,16 @@ const doSignIn = async (req, res, next) => {
             return res.status(404).json(errorResponse('Invalid Mobile number', 404))
         }
 
+        if (
+            process.env.AUTH_MIGRATION_MODE === 'rs256_only' ||
+            isUser._doc.auth_provider === 'CENTRAL_AUTH' ||
+            !isUser._doc.text_password
+        ) {
+            return res.status(403).json(
+                errorResponse('Account authentication is managed by Alliance Central Auth', 403)
+            )
+        }
+
         // Validate Password
         const passwordCheck = await bcrypt.compare(password, isUser._doc.text_password);
 
@@ -209,6 +219,16 @@ const changeTextPassword = async (req, res, next) => {
         }
 
         const userData = await findStaffByAccId(new ObjectId(acc_id))
+        if (
+            !userData ||
+            process.env.AUTH_MIGRATION_MODE === 'rs256_only' ||
+            userData._doc.auth_provider === 'CENTRAL_AUTH' ||
+            !userData._doc.text_password
+        ) {
+            return res.status(403).json(
+                errorResponse('Password changes are managed by Alliance Central Auth (/v1/auth/password/change)', 403)
+            )
+        }
         const password_check = await bcrypt.compare(current_password, userData._doc.text_password);
 
         if (!password_check) {
@@ -236,6 +256,24 @@ const resetTextPassword = async (req, res, next) => {
 
         if (!country_code || !mobile_number || !new_password) {
             return res.status(409).json(errorResponse('Request body is missing', 409))
+        }
+
+        if (process.env.AUTH_MIGRATION_MODE === 'rs256_only') {
+            return res.status(403).json(
+                errorResponse('Password resets are managed by Alliance Central Auth (/v1/auth/password/reset)', 403)
+            )
+        }
+
+        const existingAcc = await StaffAccountModel.findOne({
+            'primary_number.country_code': country_code,
+            'primary_number.number': mobile_number,
+            dropped_account: { $ne: true }
+        }).lean()
+
+        if (existingAcc && existingAcc.auth_provider === 'CENTRAL_AUTH') {
+            return res.status(403).json(
+                errorResponse('Password resets for this account are managed by Alliance Central Auth', 403)
+            )
         }
 
         const hashedPassword = await bcrypt.hash(new_password, 10);
