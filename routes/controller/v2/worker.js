@@ -20,6 +20,7 @@ router.put('/profile/common-data', verifyToken, verifyOrigin(['ttcr_stfAcc_write
 
 // Update Profile
 router.put('/account/:accId/info', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerInfo)
+router.put('/account/:accId/primary-mobile', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerPrimaryMobile)
 router.put('/account/:accId/settings', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.updateSettings)
 
 // Delete Account

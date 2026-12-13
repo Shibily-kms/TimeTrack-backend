@@ -10,7 +10,7 @@ const geoip = require('geoip-lite');
 const { successResponse, errorResponse } = require('../helpers/response-helper')
 const { generateAccessToken, generateRefreshToken } = require('../helpers/token-helper');
 const { sendOtpToReceiver } = require('./sms-controller')
-const { findStaffByPrimaryNumber, findStaffByAccId } = require('../services/staffServices')
+const { findStaffByPrimaryNumber, findStaffByAccId, normalizeCountryCode } = require('../services/staffServices')
 const { deviceIdBuilder } = require('../helpers/id-helper')
 
 
@@ -22,10 +22,13 @@ const doSignIn = async (req, res, next) => {
             return res.status(409).json(errorResponse('Request body is missing', 409))
         }
 
+        const cleanCc = normalizeCountryCode(country_code, '91')
+        const cleanMobile = String(mobile_number || '').trim().replace(/\D/g, '')
+
         // Validate Mobile number
         const isUser = await StaffAccountModel.findOne({
-            'primary_number.country_code': country_code,
-            'primary_number.number': mobile_number,
+            'primary_number.country_code': { $in: [cleanCc, `+${cleanCc}`] },
+            'primary_number.number': cleanMobile,
             dropped_account: { $ne: true }
         })
 
@@ -54,10 +57,11 @@ const doSignIn = async (req, res, next) => {
         if (isUser._doc.two_step_auth && isUser._doc.two_step_auth.mobile_number
             && isUser._doc.two_step_auth.mobile_number.verified) {
 
+            const twoStepCc = normalizeCountryCode(isUser._doc.two_step_auth.mobile_number.country_code, '91')
             //  Send SMS
             await sendOtpToReceiver(
                 isUser._doc.acc_id,
-                isUser._doc.two_step_auth.mobile_number.country_code,
+                twoStepCc,
                 isUser._doc.two_step_auth.mobile_number.number
             )
 
@@ -68,7 +72,7 @@ const doSignIn = async (req, res, next) => {
                 redirect: true,
                 redirect_type: '2A',
                 twoA_type: 'mobile_number',
-                country_code: isUser._doc.two_step_auth.mobile_number.country_code,
+                country_code: twoStepCc,
                 mask_number: mobileNumber[0] + '*'.repeat(mobileNumber.length - 4) + mobileNumber.slice(-3),
                 acc_id: isUser._doc.acc_id,
             }
@@ -264,9 +268,12 @@ const resetTextPassword = async (req, res, next) => {
             )
         }
 
+        const cleanCc = normalizeCountryCode(country_code, '91')
+        const cleanMobile = String(mobile_number || '').trim().replace(/\D/g, '')
+
         const existingAcc = await StaffAccountModel.findOne({
-            'primary_number.country_code': country_code,
-            'primary_number.number': mobile_number,
+            'primary_number.country_code': { $in: [cleanCc, `+${cleanCc}`] },
+            'primary_number.number': cleanMobile,
             dropped_account: { $ne: true }
         }).lean()
 
@@ -278,11 +285,12 @@ const resetTextPassword = async (req, res, next) => {
 
         const hashedPassword = await bcrypt.hash(new_password, 10);
         await StaffAccountModel.updateOne({
-            'primary_number.country_code': country_code,
-            'primary_number.number': mobile_number,
+            'primary_number.country_code': { $in: [cleanCc, `+${cleanCc}`] },
+            'primary_number.number': cleanMobile,
             dropped_account: { $ne: true }
         }, {
             $set: {
+                'primary_number.country_code': cleanCc,
                 text_password: hashedPassword,
                 last_tp_changed: new Date()
             }

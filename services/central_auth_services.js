@@ -1,9 +1,24 @@
 const { default: axios } = require('axios');
 
 const getCentralAuthBaseUrl = () => {
-    const raw = process.env.CENTRAL_AUTH_BASE_URL || 'http://localhost:8010';
+    const raw =
+        process.env.CENTRAL_AUTH_BASE_URL ||
+        process.env.CENTRAL_AUTH_API_URL ||
+        'http://localhost:8080';
     return raw.replace(/\/$/, '');
 };
+
+const getProvisioningKey = () =>
+    process.env.CENTRAL_AUTH_PROVISIONING_KEY ||
+    process.env.CENTRAL_AUTH_S2S_PROVISIONING_KEY ||
+    process.env.S2S_PROVISIONING_API_KEY ||
+    '';
+
+const getAdminKey = () =>
+    process.env.CENTRAL_AUTH_ADMIN_KEY ||
+    process.env.CENTRAL_AUTH_S2S_ADMIN_KEY ||
+    process.env.S2S_ADMIN_API_KEY ||
+    '';
 
 const isCentralAuthEnabled = () => {
     if (process.env.CENTRAL_AUTH_ENABLED === 'false') {
@@ -12,7 +27,8 @@ const isCentralAuthEnabled = () => {
     return Boolean(
         process.env.CENTRAL_AUTH_ENABLED === 'true' ||
         process.env.CENTRAL_AUTH_BASE_URL ||
-        process.env.CENTRAL_AUTH_PROVISIONING_KEY
+        process.env.CENTRAL_AUTH_API_URL ||
+        getProvisioningKey()
     );
 };
 
@@ -28,6 +44,14 @@ const extractCentralAuthError = (error, fallbackMessage) => {
     return wrapped;
 };
 
+const normalizeCountryCode = (countryCode, fallback = '91') => {
+    const clean = String(countryCode || fallback)
+        .trim()
+        .replace(/^\++/, '')
+        .replace(/\D/g, '');
+    return clean || fallback;
+};
+
 /**
  * Provisions a new PENDING worker identity in Central Auth (`POST /v1/accounts`).
  * Uses `worker_uuid` (`staff_datas.uuid`) as the canonical v2 worker identifier,
@@ -35,7 +59,7 @@ const extractCentralAuthError = (error, fallbackMessage) => {
  */
 const provisionWorkerAccount = async ({
     workerUuid,
-    countryCode = '+91',
+    countryCode = '91',
     mobileNumber,
     channel = 'SMS',
     timetrackAccId,
@@ -45,7 +69,7 @@ const provisionWorkerAccount = async ({
 }) => {
     try {
         const baseUrl = getCentralAuthBaseUrl();
-        const provisioningKey = process.env.CENTRAL_AUTH_PROVISIONING_KEY;
+        const provisioningKey = getProvisioningKey();
 
         if (!provisioningKey) {
             const cfgErr = new Error('CENTRAL_AUTH_PROVISIONING_KEY is not configured');
@@ -64,15 +88,14 @@ const provisionWorkerAccount = async ({
             headers['Idempotency-Key'] = String(idempotencyKey);
         }
 
-        const formattedCc = String(countryCode || '+91').startsWith('+')
-            ? String(countryCode || '+91')
-            : `+${String(countryCode)}`;
+        const cleanCc = normalizeCountryCode(countryCode, '91');
+        const cleanMobile = String(mobileNumber || '').trim().replace(/\D/g, '');
 
         const payload = {
             worker_uuid: String(workerUuid),
             ...(staffSid ? { sid: String(staffSid) } : {}),
-            country_code: formattedCc,
-            mobile_number: String(mobileNumber),
+            country_code: cleanCc,
+            mobile_number: cleanMobile,
             channel,
             external_refs: {
                 acc_id: String(timetrackAccId)
@@ -96,7 +119,8 @@ const provisionWorkerAccount = async ({
  * from Central Auth (`GET /v1/admin/workers/:workerUuid`).
  */
 const getWorkerAuthDetails = async (workerUuid) => {
-    if (!workerUuid || !process.env.CENTRAL_AUTH_ADMIN_KEY) {
+    const adminKey = getAdminKey();
+    if (!workerUuid || !adminKey) {
         return null;
     }
 
@@ -107,7 +131,7 @@ const getWorkerAuthDetails = async (workerUuid) => {
             {
                 headers: {
                     'Accept': 'application/json',
-                    'X-Service-Api-Key': process.env.CENTRAL_AUTH_ADMIN_KEY
+                    'X-Service-Api-Key': adminKey
                 },
                 timeout: 5000
             }
@@ -131,7 +155,7 @@ const updateWorkerAuthStatus = async ({
 }) => {
     try {
         const baseUrl = getCentralAuthBaseUrl();
-        const adminKey = process.env.CENTRAL_AUTH_ADMIN_KEY;
+        const adminKey = getAdminKey();
 
         if (!adminKey) {
             const cfgErr = new Error('CENTRAL_AUTH_ADMIN_KEY is not configured');
@@ -169,7 +193,7 @@ const updateWorkerAuthStatus = async ({
  */
 const updateWorkerPrimaryMobile = async ({
     workerUuid,
-    countryCode = '+91',
+    countryCode = '91',
     mobileNumber,
     revokeSessions = true,
     reason = 'Updated via TimeTrack',
@@ -177,7 +201,7 @@ const updateWorkerPrimaryMobile = async ({
 }) => {
     try {
         const baseUrl = getCentralAuthBaseUrl();
-        const adminKey = process.env.CENTRAL_AUTH_ADMIN_KEY;
+        const adminKey = getAdminKey();
 
         if (!adminKey) {
             const cfgErr = new Error('CENTRAL_AUTH_ADMIN_KEY is not configured');
@@ -185,15 +209,14 @@ const updateWorkerPrimaryMobile = async ({
             throw cfgErr;
         }
 
-        const formattedCc = String(countryCode || '+91').startsWith('+')
-            ? String(countryCode || '+91')
-            : `+${String(countryCode)}`;
+        const cleanCc = normalizeCountryCode(countryCode, '91');
+        const cleanMobile = String(mobileNumber || '').trim().replace(/\D/g, '');
 
         const response = await axios.patch(
             `${baseUrl}/v1/admin/workers/${encodeURIComponent(String(workerUuid))}/mobile`,
             {
-                country_code: formattedCc,
-                mobile_number: String(mobileNumber),
+                country_code: cleanCc,
+                mobile_number: cleanMobile,
                 revoke_sessions: revokeSessions,
                 reason
             },
@@ -218,6 +241,7 @@ const updateWorkerPrimaryMobile = async ({
 module.exports = {
     getCentralAuthBaseUrl,
     isCentralAuthEnabled,
+    normalizeCountryCode,
     provisionWorkerAccount,
     getWorkerAuthDetails,
     updateWorkerAuthStatus,

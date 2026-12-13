@@ -5,7 +5,7 @@ const StaffAccountModel = require('../models/staff-account')
 const axios = require('axios')
 const { successResponse, errorResponse } = require('../helpers/response-helper')
 const { createRandomOTP } = require('../helpers/id-helper')
-const { findStaffByPrimaryNumber, findStaffByAccId } = require('../services/staffServices')
+const { findStaffByPrimaryNumber, findStaffByAccId, normalizeCountryCode } = require('../services/staffServices')
 const communicationService = require('../services/communication_services');
 
 
@@ -21,16 +21,18 @@ const sendSmsOtpAPI = async (otp, mobile_number, otpFor) => {
 
 const sendOtpToReceiver = async (acc_id, country_code, mobile_number, way_type) => {
     try {
+        const cleanCc = normalizeCountryCode(country_code, '91')
+        const cleanMobile = String(mobile_number || '').trim().replace(/\D/g, '')
         const otp = createRandomOTP(6)
         if (way_type === 'sms') {
-            await sendSmsOtpAPI(otp, `${country_code}${mobile_number}`, 'Account authentication')
+            await sendSmsOtpAPI(otp, `${cleanCc}${cleanMobile}`, 'Account authentication')
         }
 
         if (way_type === 'whatsapp') {
 
             await communicationService.sendWhatsappMessage({
                 senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
-                to: { phone_number: `${country_code}${mobile_number}` },
+                to: { phone_number: `${cleanCc}${cleanMobile}` },
                 type: "template",
                 content: {
                     template: {
@@ -83,14 +85,16 @@ const sendOtpToReceiver = async (acc_id, country_code, mobile_number, way_type) 
 
 const resendOtpToReceiver = async (acc_id, otp, country_code, mobile_number, way_type) => {
     try {
+        const cleanCc = normalizeCountryCode(country_code, '91')
+        const cleanMobile = String(mobile_number || '').trim().replace(/\D/g, '')
         if (way_type === 'sms') {
-            await sendSmsOtpAPI(otp, `${country_code}${mobile_number}`, 'Account authentication')
+            await sendSmsOtpAPI(otp, `${cleanCc}${cleanMobile}`, 'Account authentication')
         }
 
         if (way_type === 'whatsapp') {
             await communicationService.sendWhatsappMessage({
                 senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
-                to: { phone_number: `${country_code}${mobile_number}` },
+                to: { phone_number: `${cleanCc}${cleanMobile}` },
                 type: "template",
                 content: {
                     template: {

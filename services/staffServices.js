@@ -6,11 +6,23 @@ const communicationService = require('./communication_services')
 const centralAuthService = require('./central_auth_services')
 
 
+const normalizeCountryCode = (countryCode, fallback = '91') => {
+    const clean = String(countryCode || fallback)
+        .trim()
+        .replace(/^\++/, '')
+        .replace(/\D/g, '');
+    return clean || fallback;
+};
+
+module.exports.normalizeCountryCode = normalizeCountryCode;
+
 module.exports.findStaffByPrimaryNumber = async (countryCode, mobileNumber) => {
     try {
+        const cleanCc = normalizeCountryCode(countryCode, '91')
+        const cleanMobile = String(mobileNumber || '').trim().replace(/\D/g, '')
         const userData = await StaffAccountModel.findOne({
-            'primary_number.country_code': countryCode,
-            'primary_number.number': mobileNumber,
+            'primary_number.country_code': { $in: [cleanCc, `+${cleanCc}`] },
+            'primary_number.number': cleanMobile,
             dropped_account: { $ne: true }
 
         })
@@ -172,7 +184,8 @@ module.exports.autoWhatsappMessageToStaff = async () => {
 
         allStaff?.map(async (staff) => {
 
-            const whatsapp_number = `${staff?.whatsapp_number?.country_code}${staff?.whatsapp_number?.number}`
+            const cleanWaCc = String(staff?.whatsapp_number?.country_code || '').replace(/^\++/, '')
+            const whatsapp_number = `${cleanWaCc}${staff?.whatsapp_number?.number || ''}`
             const getRandomNumber = Math.floor(Math.random() * 3) + 1
             const staffName = `${staff?.first_name} ${staff?.last_name}`
             const years = new Date().getFullYear() - new Date(staff?.join_date).getFullYear()

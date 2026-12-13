@@ -8,11 +8,25 @@ const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const { successResponse, errorResponse } = require('../helpers/response-helper')
 const { schedulerFunction } = require('../controllers/auto-fun-controller');
-const { findStaffByPrimaryNumber } = require('../services/staffServices');
+const { findStaffByPrimaryNumber, normalizeCountryCode } = require('../services/staffServices');
 const { YYYYMMDDFormat } = require('../helpers/dateUtils');
 const staffServices = require('../services/staffServices');
 const centralAuthService = require('../services/central_auth_services');
 const { findLastNumber } = require('../helpers/id-helper');
+
+const stripCountryCodePlus = (cc, fallback = '') => {
+    const clean = String(cc || fallback).trim().replace(/^\++/, '').replace(/\D/g, '')
+    return clean || fallback
+}
+
+const sanitizeContactCountryCode = (contactObj) => {
+    if (!contactObj || typeof contactObj !== 'object') return contactObj
+    const plain = contactObj._doc ? { ...contactObj._doc } : { ...contactObj }
+    if (plain.country_code !== undefined && plain.country_code !== null) {
+        plain.country_code = stripCountryCodePlus(plain.country_code, plain.number ? '91' : '')
+    }
+    return plain
+}
 
 
 
@@ -58,9 +72,15 @@ const getSingeStaffInfo = async (req, res, next) => {
 
         const responseData = {}
 
+        const linkedWorkerUuid = userData._doc.uuid || accountData?._doc?.worker_uuid || null
+        let centralAuthInfo = null
+        if (linkedWorkerUuid && centralAuthService.isCentralAuthEnabled()) {
+            centralAuthInfo = await centralAuthService.getWorkerAuthDetails(linkedWorkerUuid)
+        }
+
         // from user Data
         responseData._id = userData._doc._id
-        responseData.worker_uuid = userData._doc.uuid || accountData?._doc?.worker_uuid || null
+        responseData.worker_uuid = linkedWorkerUuid
         responseData.sid = userData._doc.sid
         responseData.first_name = userData._doc.first_name
         responseData.last_name = userData._doc.last_name
@@ -69,11 +89,19 @@ const getSingeStaffInfo = async (req, res, next) => {
         responseData.delete = userData._doc.delete || false
         responseData.designation = userData._doc.designation.designation || null
         responseData.designation_id = userData._doc.designation._id
-        responseData.secondary_number = userData._doc.secondary_number
-        responseData.whatsapp_number = userData._doc.whatsapp_number
+        responseData.secondary_number = sanitizeContactCountryCode(userData._doc.secondary_number)
+        responseData.whatsapp_number = sanitizeContactCountryCode(userData._doc.whatsapp_number)
 
-        // from account data
-        responseData.primary_number = accountData._doc.primary_number
+        // from account data (enriched with Central Auth mobile verification when available)
+        responseData.primary_number = accountData?._doc?.primary_number
+            ? {
+                ...sanitizeContactCountryCode(accountData._doc.primary_number),
+                verified:
+                    centralAuthInfo?.mobile_verified_at ||
+                    accountData._doc.primary_number?.verified ||
+                    null
+            }
+            : null
 
         // from other
         responseData.profile_status = profileCompletionData.percentage
@@ -86,7 +114,7 @@ const getSingeStaffInfo = async (req, res, next) => {
             responseData.balance_CF = userData._doc.balance_CF
             responseData.punch_type = userData._doc.punch_type
             responseData.auto_punch_out = userData._doc.auto_punch_out
-            responseData.official_number = userData._doc.official_number
+            responseData.official_number = sanitizeContactCountryCode(userData._doc.official_number)
             responseData.join_date = userData._doc.join_date
             responseData.work_mode = userData._doc.work_mode
             responseData.e_type = userData._doc.e_type
@@ -98,7 +126,10 @@ const getSingeStaffInfo = async (req, res, next) => {
             responseData.address = userData._doc.address
             responseData.blood_group = userData._doc.blood_group
             responseData.whatsapp_number = userData._doc.whatsapp_number
-            responseData.last_tp_changed = accountData._doc.last_tp_changed
+            responseData.last_tp_changed =
+                centralAuthInfo?.credential_meta?.password_changed_at ||
+                centralAuthInfo?.credential_meta?.password_set_at ||
+                accountData._doc.last_tp_changed
             responseData.email_address = userData._doc.email_address?.mail
                 ? userData._doc.email_address
                 : accountData._doc.email_address
@@ -231,7 +262,14 @@ const getAllStaffs = async (req, res, next) => {
 
         ])
 
-        res.status(201).json(successResponse('Staff account list', staffList))
+        const cleanStaffList = staffList.map((item) => ({
+            ...item,
+            ...(item.primary_number
+                ? { primary_number: sanitizeContactCountryCode(item.primary_number) }
+                : {})
+        }))
+
+        res.status(201).json(successResponse('Staff account list', cleanStaffList))
 
     } catch (error) {
         next(error)
@@ -285,13 +323,16 @@ const newPassword = async (req, res, next) => {
             return res.status(409).json(errorResponse('Request body is missing', 409))
         }
 
+        const cleanCc = normalizeCountryCode(country_code, '91')
+        const cleanMobile = String(mobile_number || '').trim().replace(/\D/g, '')
         const hashedPassword = await bcrypt.hash(newPass, 10);
         await StaffAccountModel.updateOne({
-            'primary_number.country_code': country_code,
-            'primary_number.number': mobile_number,
+            'primary_number.country_code': { $in: [cleanCc, `+${cleanCc}`] },
+            'primary_number.number': cleanMobile,
             dropped_account: { $ne: true }
         }, {
             $set: {
+                'primary_number.country_code': cleanCc,
                 text_password: hashedPassword,
                 last_tp_changed: new Date()
             }
@@ -390,6 +431,13 @@ const updateWorkerContact = async (req, res, next) => {
             return res.status(409).json(errorResponse('Request body is missing', 409))
         }
 
+        // Primary (login) mobile number is strictly HR-managed via TT Controller
+        if (type === 'primary_number') {
+            return res.status(403).json(
+                errorResponse('Login mobile number can only be updated by HR Administration.', 403)
+            )
+        }
+
         const userData = await StaffModel.findOne({ _id: new ObjectId(acc_id), delete: { $ne: true } })
         const accountData = await StaffAccountModel.findOne({ acc_id: new ObjectId(acc_id), dropped_account: { $ne: true } })
 
@@ -397,15 +445,24 @@ const updateWorkerContact = async (req, res, next) => {
             return res.status(404).json(errorResponse('Invalid account Id', 404))
         }
 
+        const normalizedContact =
+            type !== 'email_address' && contact && typeof contact === 'object'
+                ? {
+                    ...contact,
+                    country_code: stripCountryCodePlus(contact.country_code, contact.number ? '91' : ''),
+                    number: contact.number ? String(contact.number).trim().replace(/\D/g, '') : ''
+                }
+                : contact
+
         // Primary number and secondary number match validation
-        if (type === 'primary_number' && userData._doc.secondary_number?.country_code === contact.country_code
-            && userData._doc.secondary_number?.number === contact.number
+        if (type === 'primary_number' && stripCountryCodePlus(userData._doc.secondary_number?.country_code) === normalizedContact.country_code
+            && userData._doc.secondary_number?.number === normalizedContact.number
         ) {
             return res.status(400).json(errorResponse('The Primary and Secondary numbers cannot be the same.', 400))
         }
 
-        if (type === 'secondary_number' && accountData._doc.primary_number?.country_code === contact.country_code
-            && accountData._doc.primary_number?.number === contact.number
+        if (type === 'secondary_number' && stripCountryCodePlus(accountData._doc.primary_number?.country_code, '91') === normalizedContact.country_code
+            && accountData._doc.primary_number?.number === normalizedContact.number
         ) {
             return res.status(400).json(errorResponse('The Primary and Secondary numbers cannot be the same.', 400))
         }
@@ -413,8 +470,8 @@ const updateWorkerContact = async (req, res, next) => {
         // Check the primary number is Unique
         if (type === 'primary_number') {
             const accountValidation = await StaffAccountModel.findOne({
-                'primary_number.country_code': contact.country_code,
-                'primary_number.number': contact.number,
+                'primary_number.country_code': { $in: [normalizedContact.country_code, `+${normalizedContact.country_code}`] },
+                'primary_number.number': normalizedContact.number,
                 dropped_account: { $ne: true }
             })
 
@@ -426,8 +483,8 @@ const updateWorkerContact = async (req, res, next) => {
             if (linkedWorkerUuid && centralAuthService.isCentralAuthEnabled()) {
                 await centralAuthService.updateWorkerPrimaryMobile({
                     workerUuid: linkedWorkerUuid,
-                    countryCode: contact.country_code || '+91',
-                    mobileNumber: contact.number,
+                    countryCode: normalizedContact.country_code || '91',
+                    mobileNumber: normalizedContact.number,
                     revokeSessions: true,
                     reason: 'Updated primary number via TimeTrack',
                     actorId: req.user?.worker_uuid || req.user?.acc_id || acc_id
@@ -441,8 +498,8 @@ const updateWorkerContact = async (req, res, next) => {
             await StaffAccountModel.updateOne({ acc_id: new ObjectId(acc_id) }, {
                 $set: {
                     primary_number: {
-                        country_code: contact.country_code,
-                        number: contact.number,
+                        country_code: normalizedContact.country_code || '91',
+                        number: normalizedContact.number,
                         verified: null
                     }
                 }
@@ -459,7 +516,7 @@ const updateWorkerContact = async (req, res, next) => {
         } else {
             await StaffModel.updateOne({ _id: new ObjectId(acc_id) }, {
                 $set: {
-                    [type]: contact
+                    [type]: normalizedContact
                 }
             })
         }
@@ -511,10 +568,19 @@ const createAccount = async (req, res, next) => {
             return res.status(409).json(errorResponse('Request body is missing', 409))
         }
 
-        let existingUser = await findStaffByPrimaryNumber(primary_number?.country_code, primary_number?.number)
+        const primaryCc = normalizeCountryCode(primary_number?.country_code, '91')
+        const primaryMobile = String(primary_number?.number || '').trim().replace(/\D/g, '')
+
+        let existingUser = await findStaffByPrimaryNumber(primaryCc, primaryMobile)
         if (existingUser) {
             return res.status(409).json(errorResponse('This Primary number already exists', 409))
         }
+
+        const rawWhatsapp = req.body.whatsapp_number?.number
+            ? req.body.whatsapp_number
+            : req.body.whatsapp?.number
+                ? req.body.whatsapp
+                : null
 
         // work time convert
         const timeSplit = req.body.current_working_time.split(':')
@@ -552,18 +618,18 @@ const createAccount = async (req, res, next) => {
             blood_group: req.body.blood_group || null,
             secondary_number: req.body.secondary_number?.number ?
                 {
-                    country_code: req.body.secondary_number?.country_code || '',
-                    number: req.body.secondary_number?.number || ''
+                    country_code: normalizeCountryCode(req.body.secondary_number?.country_code, '91'),
+                    number: String(req.body.secondary_number?.number).trim().replace(/\D/g, '')
                 } : undefined,
             official_number: req.body.official_number?.number ?
                 {
-                    country_code: req.body.official_number?.country_code || '',
-                    number: req.body.official_number?.number || ''
+                    country_code: normalizeCountryCode(req.body.official_number?.country_code, '91'),
+                    number: String(req.body.official_number?.number).trim().replace(/\D/g, '')
                 } : undefined,
-            whatsapp_number: req.body.whatsapp_number?.number ?
+            whatsapp_number: rawWhatsapp?.number ?
                 {
-                    country_code: req.body.whatsapp_number?.country_code || '',
-                    number: req.body.whatsapp_number?.number || ''
+                    country_code: normalizeCountryCode(rawWhatsapp?.country_code, '91'),
+                    number: String(rawWhatsapp?.number).trim().replace(/\D/g, '')
                 } : undefined,
             join_date: req.body.join_date || '',
             work_mode: req.body.work_mode || '',
@@ -590,8 +656,8 @@ const createAccount = async (req, res, next) => {
                 try {
                     centralAccount = await centralAuthService.provisionWorkerAccount({
                         workerUuid: staffData.uuid,
-                        countryCode: req.body.primary_number?.country_code || '+91',
-                        mobileNumber: req.body.primary_number?.number,
+                        countryCode: primaryCc,
+                        mobileNumber: primaryMobile,
                         channel: req.body.otp_channel || 'SMS',
                         timetrackAccId: staffData._id,
                         staffSid: sid,
@@ -617,8 +683,8 @@ const createAccount = async (req, res, next) => {
                     worker_uuid: staffData?.uuid,
                     auth_provider: 'CENTRAL_AUTH',
                     primary_number: {
-                        country_code: req.body.primary_number?.country_code || '',
-                        number: req.body.primary_number?.number || ''
+                        country_code: primaryCc,
+                        number: primaryMobile
                     },
                     email_address: {
                         mail: req.body.email_id
@@ -645,8 +711,8 @@ const createAccount = async (req, res, next) => {
                 worker_uuid: staffData?.uuid,
                 auth_provider: 'LEGACY',
                 primary_number: {
-                    country_code: req.body.primary_number?.country_code || '',
-                    number: req.body.primary_number?.number || ''
+                    country_code: primaryCc,
+                    number: primaryMobile
                 },
                 email_address: {
                     mail: req.body.email_id
@@ -1202,10 +1268,93 @@ const getStaffListOriginBase = async (req, res, next) => {
 
 
 
+const adminUpdateWorkerPrimaryMobile = async (req, res, next) => {
+    try {
+        const acc_id = req.params.accId
+        const { country_code = '91', mobile_number, reason = 'HR updated primary mobile number' } = req.body
+
+        if (!acc_id || !mobile_number || String(mobile_number).trim().length < 7) {
+            return res.status(409).json(errorResponse('Valid primary mobile number is required', 409))
+        }
+
+        const cleanCc = normalizeCountryCode(country_code, '91')
+        const cleanNumber = String(mobile_number).replace(/\D/g, '')
+
+        const [userData, accountData] = await Promise.all([
+            StaffModel.findOne({ _id: new ObjectId(acc_id), delete: { $ne: true } }),
+            StaffAccountModel.findOne({ acc_id: new ObjectId(acc_id), dropped_account: { $ne: true } })
+        ])
+
+        if (!userData || !accountData) {
+            return res.status(404).json(errorResponse('Invalid account Id', 404))
+        }
+
+        if (
+            stripCountryCodePlus(userData._doc.secondary_number?.country_code) === cleanCc &&
+            userData._doc.secondary_number?.number === cleanNumber
+        ) {
+            return res.status(400).json(
+                errorResponse('The Primary and Secondary numbers cannot be the same.', 400)
+            )
+        }
+
+        const duplicateAccount = await StaffAccountModel.findOne({
+            'primary_number.country_code': { $in: [cleanCc, `+${cleanCc}`] },
+            'primary_number.number': cleanNumber,
+            dropped_account: { $ne: true }
+        })
+
+        if (duplicateAccount && String(duplicateAccount._doc.acc_id) !== String(acc_id)) {
+            return res.status(409).json(
+                errorResponse('This primary number is currently registered to another worker.', 409)
+            )
+        }
+
+        const linkedWorkerUuid = userData._doc.uuid || accountData._doc.worker_uuid
+        if (linkedWorkerUuid && centralAuthService.isCentralAuthEnabled()) {
+            try {
+                await centralAuthService.updateWorkerPrimaryMobile({
+                    workerUuid: linkedWorkerUuid,
+                    countryCode: cleanCc,
+                    mobileNumber: cleanNumber,
+                    revokeSessions: true,
+                    reason: reason || 'HR updated primary mobile number in TimeTrack',
+                    actorId: req.user?.worker_uuid || req.user?.acc_id || 'timetrack-hr'
+                })
+            } catch (authErr) {
+                return res.status(authErr.statusCode || 502).json(
+                    errorResponse(authErr.message || 'Central Auth mobile update failed', authErr.statusCode || 502)
+                )
+            }
+        }
+
+        const updatedPrimary = {
+            country_code: cleanCc,
+            number: cleanNumber,
+            verified: null
+        }
+
+        await StaffAccountModel.updateOne(
+            { acc_id: new ObjectId(acc_id) },
+            { $set: { primary_number: updatedPrimary } }
+        )
+
+        return res.status(200).json(
+            successResponse('Primary login mobile number updated', {
+                acc_id,
+                worker_uuid: linkedWorkerUuid,
+                primary_number: updatedPrimary
+            })
+        )
+    } catch (error) {
+        next(error)
+    }
+}
+
 module.exports = {
     createAccount, getAllStaffs, deleteStaffAccount, getSingeStaffInfo, checkUserActive,
     updateProfile, updateSettings, newPassword, getInitialAccountInfo, updateWorkerAddress, updateWorkerContact,
-    adminUpdateWorkerInfo, updateWorkerCommonData, removeWorkerContact, getStaffStatusByOrigin, getProfileDataVerification,
+    adminUpdateWorkerInfo, adminUpdateWorkerPrimaryMobile, updateWorkerCommonData, removeWorkerContact, getStaffStatusByOrigin, getProfileDataVerification,
     verifyAndAddProAccount, getAllProAccounts, deactivateProAccount, getStaffListOriginBase, getFilterWorkers
 
 }
