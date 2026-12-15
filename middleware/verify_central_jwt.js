@@ -4,10 +4,7 @@ const { createPublicKey } = require('crypto');
 const jwt = require('jsonwebtoken');
 
 /**
- * Reusable Central Auth JWT Verification Middleware (CommonJS)
- * Supports staged zero-downtime migration:
- * - `mode: 'dual'`       -> Verifies RS256 Central Auth JWTs AND legacy HS256 JWTs (strictly separated by header.alg)
- * - `mode: 'rs256_only'` -> Enforces RS256 Central Auth JWTs exclusively after cutover
+ * TimeTrack Central Auth RS256 JWT verification.
  */
 function createCentralJwtVerifier({
   issuer = 'https://auth.api.alliancewatersolutions.com',
@@ -15,10 +12,8 @@ function createCentralJwtVerifier({
   publicKeyPem = process.env.CENTRAL_AUTH_PUBLIC_KEY_PEM || null,
   jwksUri = process.env.CENTRAL_AUTH_JWKS_URI || null,
   jwksCacheTtlMs = 5 * 60 * 1000,
-  mode = process.env.AUTH_MIGRATION_MODE || 'dual',
-  legacyHs256Secret = process.env.ACCESS_TOKEN || null,
+  sessionCheckUrl = null,
   resolveWorkerContext = null,
-  verifyLegacySession = null,
 } = {}) {
   let jwksCache = { keysByKid: new Map(), defaultPem: null, expiresAt: 0 };
 
@@ -68,6 +63,23 @@ function createCentralJwtVerifier({
     });
   }
 
+  async function checkCentralSession(authHeader, claims) {
+    const options = {
+      headers: { Authorization: authHeader, Accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    };
+    const response = await fetch(sessionCheckUrl, options);
+    if (response.status !== 404) return response.status;
+
+    // Older Central Auth builds validate the same worker and session on /me.
+    const identity = await fetch(new URL('me', sessionCheckUrl), options);
+    if (identity.status === 401 || identity.status === 403) return identity.status;
+    if (identity.status !== 200) return 503;
+    const { data } = await identity.json();
+    return data?.worker_uuid === claims.sub && data?.current_session_id === claims.sid ? 204 : 503;
+  }
+
   return async function verifyToken(req, res, next) {
     try {
       const authHeader = req.headers.authorization;
@@ -101,6 +113,21 @@ function createCentralJwtVerifier({
           return sendUnauthorized(res, msg);
         }
 
+        if (sessionCheckUrl) {
+          let status;
+          try {
+            status = await checkCentralSession(authHeader, claims);
+          } catch {
+            return res.status(503).json({ message: 'Central Auth session check unavailable' });
+          }
+          if (status === 401 || status === 403) {
+            return sendUnauthorized(res, 'Authentication session is invalid or revoked');
+          }
+          if (status !== 204) {
+            return res.status(503).json({ message: 'Central Auth session check unavailable' });
+          }
+        }
+
         const baseUser = {
           worker_uuid: String(claims.sub),
           session_id: String(claims.sid),
@@ -117,34 +144,6 @@ function createCentralJwtVerifier({
         }
 
         req.user = baseUser;
-        return next();
-      }
-
-      if (mode === 'dual' && alg === 'HS256' && legacyHs256Secret) {
-        let legacyClaims;
-        try {
-          legacyClaims = jwt.verify(token, legacyHs256Secret, {
-            algorithms: ['HS256'],
-          });
-        } catch {
-          return sendUnauthorized(res, 'Authorization token is expired');
-        }
-
-        if (typeof verifyLegacySession === 'function') {
-          const legacyUser = await verifyLegacySession(legacyClaims, req);
-          if (!legacyUser) {
-            return sendUnauthorized(res, 'Invalid Authorization token');
-          }
-          req.user = Object.assign({}, legacyUser, { auth_source: 'legacy_hs256' });
-          return next();
-        }
-
-        req.user = {
-          acc_id: legacyClaims.accId || null,
-          dvc_id: legacyClaims.dvcId || null,
-          worker_uuid: legacyClaims.workerUuid || null,
-          auth_source: 'legacy_hs256',
-        };
         return next();
       }
 

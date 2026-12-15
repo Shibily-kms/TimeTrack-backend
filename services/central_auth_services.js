@@ -238,6 +238,25 @@ const updateWorkerPrimaryMobile = async ({
     }
 };
 
+const setWorkerBlocked = async ({ workerUuid, blocked, actorId }) => {
+    const adminKey = getAdminKey()
+    if (!adminKey) {
+        const error = new Error('Central Auth admin access is not configured')
+        error.statusCode = 503
+        throw error
+    }
+    try {
+        const response = await axios.patch(
+            `${getCentralAuthBaseUrl()}/v1/admin/workers/${encodeURIComponent(workerUuid)}/block`,
+            { blocked },
+            { headers: { 'X-Service-Api-Key': adminKey, 'X-Actor-Id': String(actorId) }, timeout: 10000 }
+        )
+        return response.data.data
+    } catch (error) {
+        throw extractCentralAuthError(error, 'Failed to update worker access in Central Auth')
+    }
+}
+
 module.exports = {
     getCentralAuthBaseUrl,
     isCentralAuthEnabled,
@@ -245,5 +264,6 @@ module.exports = {
     provisionWorkerAccount,
     getWorkerAuthDetails,
     updateWorkerAuthStatus,
-    updateWorkerPrimaryMobile
+    updateWorkerPrimaryMobile,
+    setWorkerBlocked
 };

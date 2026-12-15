@@ -2,7 +2,8 @@ const express = require('express');
 const router = express.Router();
 const { verifyToken } = require('../../../middleware/verify-middleware')
 const staffController = require('../../../controllers/staff-controllers')
-const deviceController = require('../../../controllers/device-controller')
+const contactVerification = require('../../../controllers/contact-verification-controller')
+const { errorResponse } = require('../../../helpers/response-helper')
 
 //? Base Route : /v2/worker
 //? Base In Domain : api.staff.domain.com/v2/worker/
@@ -10,18 +11,21 @@ const deviceController = require('../../../controllers/device-controller')
 
 // Get single Details
 router.get('/initial-info', verifyToken, staffController.getInitialAccountInfo)
-router.get('/account/:accId', verifyToken, staffController.getSingeStaffInfo)
-router.get('/account/:accId/profile-status', verifyToken, staffController.getProfileDataVerification)
+const ownProfile = (req, res, next) => String(req.user.acc_id) === req.params.accId
+    ? next()
+    : res.status(403).json(errorResponse('Profile access denied', 403))
+router.get('/account/:accId', verifyToken, ownProfile, staffController.getSingeStaffInfo)
+router.get('/account/:accId/profile-status', verifyToken, ownProfile, staffController.getProfileDataVerification)
 
-// Update Account
-router.put('/account/:accId/address', verifyToken, staffController.updateWorkerAddress)
-router.put('/account/:accId/contact', verifyToken, staffController.updateWorkerContact)
-router.delete('/account/:accId/contact', verifyToken, staffController.removeWorkerContact)
+// Verify an existing contact.
+router.post('/contact/otp/request', verifyToken, contactVerification.requestOtp)
+router.post('/contact/otp/verify', verifyToken, contactVerification.verifyOtp)
 
-// Device
-router.get('/:accId/device', verifyToken, deviceController.getUserDevices)
-router.delete('/:accId/device/:dvcId', verifyToken, deviceController.terminateDevice)
-router.delete('/:accId/device/inactive/terminate', verifyToken, deviceController.terminateAllInactiveDevices)
+const legacyDeviceRoute = (_req, res) => {
+    res.status(410).json(errorResponse('TimeTrack device sessions are managed by Central Auth.', 410))
+}
+router.get('/:accId/device', legacyDeviceRoute)
+router.delete(['/:accId/device/:dvcId', '/:accId/device/inactive/terminate'], legacyDeviceRoute)
 
 
 

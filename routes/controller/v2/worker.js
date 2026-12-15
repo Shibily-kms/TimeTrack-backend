@@ -21,6 +21,9 @@ router.put('/profile/common-data', verifyToken, verifyOrigin(['ttcr_stfAcc_write
 // Update Profile
 router.put('/account/:accId/info', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerInfo)
 router.put('/account/:accId/primary-mobile', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerPrimaryMobile)
+router.put('/account/:accId/mobile-numbers', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerMobileNumbers)
+router.put('/account/:accId/relative-contact', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerRelative)
+router.put('/account/:accId/block', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminSetWorkerBlocked)
 router.put('/account/:accId/settings', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.updateSettings)
 
 // Delete Account
