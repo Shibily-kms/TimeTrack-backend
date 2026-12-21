@@ -24,6 +24,7 @@ router.put('/account/:accId/primary-mobile', verifyToken, verifyOrigin(['ttcr_st
 router.put('/account/:accId/mobile-numbers', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerMobileNumbers)
 router.put('/account/:accId/relative-contact', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerRelative)
 router.put('/account/:accId/block', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminSetWorkerBlocked)
+router.put('/account/:accId/app-access', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerAppAccess)
 router.put('/account/:accId/settings', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.updateSettings)
 
 // Delete Account

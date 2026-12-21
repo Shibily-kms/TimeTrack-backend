@@ -84,10 +84,36 @@ const staffSchema = new mongoose.Schema(
             wa_verified: Date
         },
         relative_contact: {
+            type: {
+                type: String,
+                enum: ['primary', 'secondary'],
+                default: 'primary'
+            },
             name: String,
+            relationship: String,
             country_code: String,
             number: String
         },
+        relative_contacts: [{
+            type: {
+                type: String,
+                enum: ['primary', 'secondary'],
+                required: true
+            },
+            name: {
+                type: String,
+                required: true
+            },
+            relationship: String,
+            country_code: {
+                type: String,
+                required: true
+            },
+            number: {
+                type: String,
+                required: true
+            }
+        }],
         pro_account: [{
             origin: String,
             assign_date: Date

@@ -34,10 +34,63 @@ function parseStaffPhone(contact) {
     return { country_code: countryCode, number }
 }
 
-function parseRelativeContact(contact) {
+const PRIMARY_RELATIVE_RELATIONSHIPS = ['Spouse', 'Father', 'Mother', 'Son/Daughter', 'Brother/Sister', 'Guardian', 'Other']
+const SECONDARY_RELATIVE_RELATIONSHIPS = ['Spouse', 'Father', 'Mother', 'Son/Daughter', 'Brother/Sister', 'Guardian', 'Friend/Colleague', 'Other']
+
+function parseRelativeContact(contact, forcedType = null) {
+    const type = forcedType || (contact?.type === 'secondary' ? 'secondary' : 'primary')
     const name = typeof contact?.name === 'string' ? contact.name.trim() : ''
+    const relationship = typeof contact?.relationship === 'string' ? contact.relationship.trim() : ''
     const phone = parseStaffPhone(contact)
-    return name && name.length <= 100 && phone ? { name, ...phone } : null
+    if (!name || name.length > 100 || !relationship || relationship.length > 50 || !phone) {
+        return null
+    }
+    return { type, name, relationship, ...phone }
+}
+
+function parseRelativeContacts(relativeContacts, legacyContact) {
+    if (Array.isArray(relativeContacts) && relativeContacts.length > 0) {
+        const byType = new Map()
+        for (const item of relativeContacts) {
+            const parsed = parseRelativeContact(item)
+            if (!parsed) {
+                return { error: 'Enter full name, relationship, and a valid mobile number for each relative contact' }
+            }
+            if (byType.has(parsed.type)) {
+                return { error: `Duplicate ${parsed.type} relative contact` }
+            }
+            byType.set(parsed.type, parsed)
+        }
+        return { contacts: Array.from(byType.values()), error: null }
+    }
+    if (legacyContact && (legacyContact.name || legacyContact.number)) {
+        const parsed = parseRelativeContact(legacyContact, 'primary')
+        if (!parsed) {
+            return { error: 'Enter the relative’s full name, relationship, and a valid mobile number' }
+        }
+        return { contacts: [parsed], error: null }
+    }
+    return { contacts: [], error: null }
+}
+
+function normalizeRelativeContacts(userData) {
+    const list = Array.isArray(userData?.relative_contacts)
+        ? userData.relative_contacts
+            .map((item) => {
+                const plain = typeof item?.toObject === 'function' ? item.toObject() : item
+                return plain && (plain.name || plain.number)
+                    ? { ...plain, type: plain.type === 'secondary' ? 'secondary' : 'primary' }
+                    : null
+            })
+            .filter(Boolean)
+        : []
+    if (list.length > 0) return list
+    const legacy = userData?.relative_contact
+    if (legacy && (legacy.name || legacy.number)) {
+        const plain = typeof legacy.toObject === 'function' ? legacy.toObject() : legacy
+        return [{ ...plain, type: 'primary' }]
+    }
+    return []
 }
 
 
@@ -110,8 +163,12 @@ const getSingeStaffInfo = async (req, res, next) => {
                 wa_verified: sameNumber(contact, userData[type]) ? whatsappVerification(userData, type) : null
             } : null
         }
-        responseData.relative_contact = userData.relative_contact?.name ? userData.relative_contact : null
+        const relativeContacts = normalizeRelativeContacts(userData)
+        responseData.relative_contacts = relativeContacts
+        responseData.relative_contact = relativeContacts.find((item) => item.type === 'primary') ||
+            (userData.relative_contact?.name ? userData.relative_contact : null)
         responseData.auth_status = centralAuthInfo?.status || null
+        responseData.app_access_enabled = centralAuthInfo?.app_access_enabled !== false
         responseData.profile_status = profileCompletionData.percentage
         responseData.pro_account = userData.pro_account || []
 
@@ -330,10 +387,11 @@ const createAccount = async (req, res, next) => {
             return res.status(400).json(errorResponse('The primary and secondary numbers cannot be the same', 400))
         }
         const { country_code: primaryCc, number: primaryMobile } = primary
-        const relative = req.body.relative_contact ? parseRelativeContact(req.body.relative_contact) : null
-        if (req.body.relative_contact && !relative) {
-            return res.status(400).json(errorResponse('Enter the relative’s name and a valid mobile number', 400))
+        const parsedRelatives = parseRelativeContacts(req.body.relative_contacts, req.body.relative_contact)
+        if (parsedRelatives.error) {
+            return res.status(400).json(errorResponse(parsedRelatives.error, 400))
         }
+        const primaryRelative = parsedRelatives.contacts.find((item) => item.type === 'primary') || null
 
         if (!centralAuthService.isCentralAuthEnabled()) return res.status(503).json(errorResponse('Central Auth is required to create workers', 503))
         const existingUser = await findStaffByPrimaryNumber(primaryCc, primaryMobile)
@@ -376,7 +434,8 @@ const createAccount = async (req, res, next) => {
             punch_type: 'scanner',
             blood_group: req.body.blood_group || null,
             primary_number: { ...primary, verified: null, wa_verified: null },
-            ...(relative ? { relative_contact: relative } : {}),
+            ...(parsedRelatives.contacts.length ? { relative_contacts: parsedRelatives.contacts } : {}),
+            ...(primaryRelative ? { relative_contact: primaryRelative } : {}),
             secondary_number: secondary ? { ...secondary, verified: null, wa_verified: null } : undefined,
             official_number: official ? { ...official, verified: null, wa_verified: null } : undefined,
             join_date: req.body.join_date || '',
@@ -401,11 +460,14 @@ const createAccount = async (req, res, next) => {
 
             let centralAccount = null
             try {
+                const appAccessEnabled =
+                    typeof req.body.app_access_enabled === 'boolean' ? req.body.app_access_enabled : true
                 centralAccount = await centralAuthService.provisionWorkerAccount({
                     workerUuid: staffData.uuid,
                     countryCode: primaryCc,
                     mobileNumber: primaryMobile,
                     channel: req.body.otp_channel || 'SMS',
+                    appAccessEnabled,
                     timetrackAccId: staffData._id,
                     staffSid: sid,
                     actorId: req.user?.worker_uuid || req.user?.acc_id || 'timetrack-hr',
@@ -433,7 +495,8 @@ const createAccount = async (req, res, next) => {
                 acc_id: staffData._id,
                 sid,
                 worker_uuid: staffData.uuid,
-                auth_status: centralAccount?.status || 'PENDING'
+                auth_status: centralAccount?.status || 'PENDING',
+                app_access_enabled: centralAccount?.app_access_enabled !== false
             }))
 
         } else {
@@ -557,13 +620,33 @@ const adminUpdateWorkerMobileNumbers = async (req, res, next) => {
 const adminUpdateWorkerRelative = async (req, res, next) => {
     try {
         const relative = parseRelativeContact(req.body)
-        if (!relative) return res.status(400).json(errorResponse('Enter the relative’s name and a valid mobile number', 400))
-        const updated = await StaffModel.updateOne(
+        if (!relative) {
+            return res.status(400).json(errorResponse('Enter full name, relationship, and a valid mobile number', 400))
+        }
+        const staff = await StaffModel.findOne(
             { _id: req.params.accId, delete: { $ne: true } },
-            { $set: { relative_contact: relative } }
+            'relative_contact relative_contacts'
         )
-        if (!updated.matchedCount) return res.status(404).json(errorResponse('Invalid account Id', 404))
-        return res.status(200).json(successResponse('Relative contact saved', { relative_contact: relative }, 200))
+        if (!staff) return res.status(404).json(errorResponse('Invalid account Id', 404))
+
+        const existing = normalizeRelativeContacts(staff).filter((item) => item.type !== relative.type)
+        const updatedContacts = [
+            ...existing,
+            relative
+        ].sort((a, b) => (a.type === 'primary' ? -1 : b.type === 'primary' ? 1 : 0))
+        const primaryRelative = updatedContacts.find((item) => item.type === 'primary') || null
+
+        const updateFields = { relative_contacts: updatedContacts }
+        if (primaryRelative) updateFields.relative_contact = primaryRelative
+
+        await StaffModel.updateOne(
+            { _id: req.params.accId, delete: { $ne: true } },
+            { $set: updateFields }
+        )
+        return res.status(200).json(successResponse('Relative contact saved', {
+            relative_contacts: updatedContacts,
+            relative_contact: primaryRelative
+        }, 200))
     } catch (error) {
         return next(error)
     }
@@ -585,6 +668,36 @@ const adminSetWorkerBlocked = async (req, res, next) => {
             auth_status: result.status,
             revoked_sessions_count: result.revoked_sessions_count
         }, 200))
+    } catch (error) {
+        return next(error)
+    }
+}
+
+const adminUpdateWorkerAppAccess = async (req, res, next) => {
+    try {
+        const { app_access_enabled, reason = null } = req.body || {}
+        if (typeof app_access_enabled !== 'boolean') {
+            return res.status(400).json(errorResponse('app_access_enabled boolean is required', 400))
+        }
+        const worker = await StaffModel.findOne({ _id: req.params.accId, delete: { $ne: true } }, 'uuid').lean()
+        if (!worker?.uuid) return res.status(404).json(errorResponse('Linked worker account not found', 404))
+
+        const result = await centralAuthService.updateWorkerAppAccess({
+            workerUuid: worker.uuid,
+            appAccessEnabled: app_access_enabled,
+            reason,
+            actorId: req.user.worker_uuid || req.user.acc_id
+        })
+        return res.status(200).json(successResponse(
+            app_access_enabled ? 'Worker app access enabled' : 'Worker app access disabled',
+            {
+                auth_status: result.status,
+                app_access_enabled: result.app_access_enabled,
+                needs_activation: Boolean(result.needs_activation),
+                revoked_sessions_count: result.revoked_sessions_count
+            },
+            200
+        ))
     } catch (error) {
         return next(error)
     }
@@ -1089,7 +1202,7 @@ module.exports = {
     createAccount, getAllStaffs, deleteStaffAccount, getSingeStaffInfo, checkUserActive,
     updateSettings, getInitialAccountInfo,
     adminUpdateWorkerInfo, adminUpdateWorkerPrimaryMobile, adminUpdateWorkerMobileNumbers, adminUpdateWorkerRelative,
-    adminSetWorkerBlocked, updateWorkerCommonData, getStaffStatusByOrigin, getProfileDataVerification,
+    adminSetWorkerBlocked, adminUpdateWorkerAppAccess, updateWorkerCommonData, getStaffStatusByOrigin, getProfileDataVerification,
     verifyAndAddProAccount, getAllProAccounts, deactivateProAccount, getStaffListOriginBase, getFilterWorkers
 
 }

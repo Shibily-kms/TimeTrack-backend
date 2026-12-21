@@ -62,6 +62,7 @@ const provisionWorkerAccount = async ({
     countryCode = '91',
     mobileNumber,
     channel = 'SMS',
+    appAccessEnabled = true,
     timetrackAccId,
     staffSid,
     actorId = 'timetrack-hr',
@@ -97,6 +98,7 @@ const provisionWorkerAccount = async ({
             country_code: cleanCc,
             mobile_number: cleanMobile,
             channel,
+            app_access_enabled: appAccessEnabled !== false,
             external_refs: {
                 acc_id: String(timetrackAccId)
             }
@@ -257,6 +259,28 @@ const setWorkerBlocked = async ({ workerUuid, blocked, actorId }) => {
     }
 }
 
+const updateWorkerAppAccess = async ({ workerUuid, appAccessEnabled, reason = null, actorId }) => {
+    const adminKey = getAdminKey()
+    if (!adminKey) {
+        const error = new Error('Central Auth admin access is not configured')
+        error.statusCode = 503
+        throw error
+    }
+    try {
+        const response = await axios.patch(
+            `${getCentralAuthBaseUrl()}/v1/admin/workers/${encodeURIComponent(workerUuid)}/app-access`,
+            {
+                app_access_enabled: Boolean(appAccessEnabled),
+                ...(reason ? { reason: String(reason).slice(0, 256) } : {})
+            },
+            { headers: { 'X-Service-Api-Key': adminKey, 'X-Actor-Id': String(actorId) }, timeout: 10000 }
+        )
+        return response.data.data
+    } catch (error) {
+        throw extractCentralAuthError(error, 'Failed to update worker app access in Central Auth')
+    }
+}
+
 module.exports = {
     getCentralAuthBaseUrl,
     isCentralAuthEnabled,
@@ -265,5 +289,6 @@ module.exports = {
     getWorkerAuthDetails,
     updateWorkerAuthStatus,
     updateWorkerPrimaryMobile,
-    setWorkerBlocked
+    setWorkerBlocked,
+    updateWorkerAppAccess
 };
