@@ -177,6 +177,24 @@ const staffSchema = new mongoose.Schema(
             verified: {
                 type: Date
             }
+        },
+        profile_image: {
+            small: {
+                type: String,
+                default: null
+            },
+            medium: {
+                type: String,
+                default: null
+            },
+            full: {
+                type: String,
+                default: null
+            },
+            updated_at: {
+                type: Date,
+                default: null
+            }
         }
     },
     {

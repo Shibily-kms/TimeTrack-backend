@@ -11,6 +11,7 @@ const staffServices = require('../services/staffServices');
 const { MOBILE_FIELDS, sameNumber, whatsappVerification, whatsappRecipient } = require('../services/staffContacts')
 const centralAuthService = require('../services/central_auth_services');
 const { findLastNumber } = require('../helpers/id-helper');
+const s3ProfileImageService = require('../services/s3ProfileImageService');
 
 const stripCountryCodePlus = (cc, fallback = '') => {
     const clean = String(cc || fallback).trim().replace(/^\++/, '').replace(/\D/g, '')
@@ -171,6 +172,7 @@ const getSingeStaffInfo = async (req, res, next) => {
         responseData.app_access_enabled = centralAuthInfo?.app_access_enabled !== false
         responseData.profile_status = profileCompletionData.percentage
         responseData.pro_account = userData.pro_account || []
+        responseData.profile_image = userData._doc.profile_image || null
 
         if (profession) {
             responseData.current_salary = userData._doc.current_salary
@@ -260,6 +262,7 @@ const getAllStaffs = async (req, res, next) => {
                     delete: 1,
                     deleteReason: 1,
                     createdAt: 1,
+                    profile_image: 1,
                     pro_account: {
                         $gt: [
                             {
@@ -359,7 +362,8 @@ const getInitialAccountInfo = async (req, res, next) => {
             delete: userInfo._doc.delete || false,
             allowed_origins: userInfo.origins_list || [],
             pro_account: userInfo.pro_account || [],
-            profile_status: profileCompletionData?.percentage || 0
+            profile_status: profileCompletionData?.percentage || 0,
+            profile_image: userInfo._doc.profile_image || null
         }
 
         res.status(201).json(successResponse('Account initial info', responseObj))
@@ -1198,11 +1202,124 @@ const adminUpdateWorkerPrimaryMobile = async (req, res, next) => {
     }
 }
 
+const getProfileImageUploadUrls = async (req, res, next) => {
+    try {
+        const { accId } = req.params
+        const { content_type } = req.body || {}
+
+        if (!ObjectId.isValid(accId)) {
+            return res.status(400).json(errorResponse('Invalid account Id', 400))
+        }
+
+        const staff = await StaffModel.findOne({ _id: new ObjectId(accId) }, { _id: 1, uuid: 1, delete: 1 })
+        if (!staff) {
+            return res.status(404).json(errorResponse('Staff account not found', 404))
+        }
+        if (staff.delete) {
+            return res.status(400).json(errorResponse('Cannot update profile image for a resigned staff member', 400))
+        }
+        if (!staff.uuid) {
+            return res.status(400).json(errorResponse('Worker UUID is missing for this staff account', 400))
+        }
+
+        const result = await s3ProfileImageService.generateProfileImageUploadUrls({
+            staffUuid: staff.uuid,
+            contentType: content_type || 'image/webp'
+        })
+
+        return res.status(200).json(successResponse('Profile image upload URLs generated', result))
+    } catch (error) {
+        next(error)
+    }
+}
+
+const saveProfileImage = async (req, res, next) => {
+    try {
+        const { accId } = req.params
+        const { small, medium, full } = req.body || {}
+
+        if (!ObjectId.isValid(accId)) {
+            return res.status(400).json(errorResponse('Invalid account Id', 400))
+        }
+
+        if (!small || !medium || !full) {
+            return res.status(400).json(errorResponse('All image sizes (small, medium, full) are required', 400))
+        }
+
+        if (
+            !s3ProfileImageService.isValidProfileImageUrl(small) ||
+            !s3ProfileImageService.isValidProfileImageUrl(medium) ||
+            !s3ProfileImageService.isValidProfileImageUrl(full)
+        ) {
+            return res.status(400).json(errorResponse('Invalid profile image URL for the configured S3 bucket', 400))
+        }
+
+        const staff = await StaffModel.findOne({ _id: new ObjectId(accId) }, { profile_image: 1, delete: 1 })
+        if (!staff) {
+            return res.status(404).json(errorResponse('Staff account not found', 404))
+        }
+        if (staff.delete) {
+            return res.status(400).json(errorResponse('Cannot update profile image for a resigned staff member', 400))
+        }
+
+        const previousProfileImage = staff.profile_image || null
+        const nextProfileImage = {
+            small,
+            medium,
+            full,
+            updated_at: new Date()
+        }
+
+        await StaffModel.updateOne(
+            { _id: new ObjectId(accId) },
+            { $set: { profile_image: nextProfileImage } }
+        )
+
+        if (previousProfileImage) {
+            s3ProfileImageService.deleteProfileImageObjects(previousProfileImage).catch(() => {})
+        }
+
+        return res.status(200).json(successResponse('Profile image updated', { profile_image: nextProfileImage }))
+    } catch (error) {
+        next(error)
+    }
+}
+
+const deleteProfileImage = async (req, res, next) => {
+    try {
+        const { accId } = req.params
+
+        if (!ObjectId.isValid(accId)) {
+            return res.status(400).json(errorResponse('Invalid account Id', 400))
+        }
+
+        const staff = await StaffModel.findOne({ _id: new ObjectId(accId) }, { profile_image: 1 })
+        if (!staff) {
+            return res.status(404).json(errorResponse('Staff account not found', 404))
+        }
+
+        const previousProfileImage = staff.profile_image || null
+        await StaffModel.updateOne(
+            { _id: new ObjectId(accId) },
+            { $set: { profile_image: { small: null, medium: null, full: null, updated_at: null } } }
+        )
+
+        if (previousProfileImage) {
+            s3ProfileImageService.deleteProfileImageObjects(previousProfileImage).catch(() => {})
+        }
+
+        return res.status(200).json(successResponse('Profile image removed', { profile_image: null }))
+    } catch (error) {
+        next(error)
+    }
+}
+
 module.exports = {
     createAccount, getAllStaffs, deleteStaffAccount, getSingeStaffInfo, checkUserActive,
     updateSettings, getInitialAccountInfo,
     adminUpdateWorkerInfo, adminUpdateWorkerPrimaryMobile, adminUpdateWorkerMobileNumbers, adminUpdateWorkerRelative,
     adminSetWorkerBlocked, adminUpdateWorkerAppAccess, updateWorkerCommonData, getStaffStatusByOrigin, getProfileDataVerification,
-    verifyAndAddProAccount, getAllProAccounts, deactivateProAccount, getStaffListOriginBase, getFilterWorkers
+    verifyAndAddProAccount, getAllProAccounts, deactivateProAccount, getStaffListOriginBase, getFilterWorkers,
+    getProfileImageUploadUrls, saveProfileImage, deleteProfileImage
 
 }

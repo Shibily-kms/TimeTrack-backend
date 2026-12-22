@@ -26,6 +26,9 @@ router.put('/account/:accId/relative-contact', verifyToken, verifyOrigin(['ttcr_
 router.put('/account/:accId/block', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminSetWorkerBlocked)
 router.put('/account/:accId/app-access', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.adminUpdateWorkerAppAccess)
 router.put('/account/:accId/settings', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.updateSettings)
+router.post('/account/:accId/profile-image/upload-url', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.getProfileImageUploadUrls)
+router.put('/account/:accId/profile-image', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.saveProfileImage)
+router.delete('/account/:accId/profile-image', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.deleteProfileImage)
 
 // Delete Account
 router.delete('/account/:accId', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.deleteStaffAccount)
