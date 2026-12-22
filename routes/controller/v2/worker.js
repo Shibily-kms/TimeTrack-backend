@@ -39,8 +39,10 @@ router.get('/pro-account/list', verifyToken, verifyOrigin(['dvur_backup_read']),
 router.delete('/pro-account/deactivate', verifyToken, verifyOrigin(['dvur_backup_read']), staffController.deactivateProAccount)
 
 
-// Software origins
+// Software origins (App Origin Access)
+router.get('/software-origins/all/staff-summary', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.getAllStaffOriginsSummary)
 router.get('/software-origins/:origin_id/list', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.getStaffListOriginBase)
+router.put('/software-origins/:origin_id/staff/:accId', verifyToken, verifyOrigin(['ttcr_stfAcc_write']), staffController.updateStaffOriginAccess)
 
 
 // catch 404 and forward to error handler

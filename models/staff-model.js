@@ -191,6 +191,10 @@ const staffSchema = new mongoose.Schema(
                 type: String,
                 default: null
             },
+            original: {
+                type: String,
+                default: null
+            },
             updated_at: {
                 type: Date,
                 default: null

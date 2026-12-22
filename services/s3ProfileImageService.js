@@ -7,7 +7,7 @@ const ALLOWED_CONTENT_TYPES = {
     'image/png': 'png',
 };
 
-const PROFILE_IMAGE_SIZES = ['small', 'medium', 'full'];
+const PROFILE_IMAGE_SIZES = ['small', 'medium', 'full', 'original'];
 const PRESIGN_EXPIRES_SECONDS = 300; // 5 minutes
 
 const getS3Config = () => {

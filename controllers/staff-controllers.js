@@ -113,7 +113,7 @@ const checkUserActive = async (req, res, next) => {
             last_name: user._doc.last_name,
             designation: designation_details,
             dob: user._doc.dob,
-            profile_image: user._doc?.profile_image || null,
+            profile_image: sanitizeProfileImage(user._doc?.profile_image),
             status: user._doc.delete ? 'Left' : 'Active',
             punch_type: user._doc.punch_type,
             auto_punch_out: user._doc.auto_punch_out,
@@ -172,7 +172,7 @@ const getSingeStaffInfo = async (req, res, next) => {
         responseData.app_access_enabled = centralAuthInfo?.app_access_enabled !== false
         responseData.profile_status = profileCompletionData.percentage
         responseData.pro_account = userData.pro_account || []
-        responseData.profile_image = userData._doc.profile_image || null
+        responseData.profile_image = sanitizeProfileImage(userData._doc.profile_image)
 
         if (profession) {
             responseData.current_salary = userData._doc.current_salary
@@ -262,7 +262,12 @@ const getAllStaffs = async (req, res, next) => {
                     delete: 1,
                     deleteReason: 1,
                     createdAt: 1,
-                    profile_image: 1,
+                    profile_image: {
+                        small: '$profile_image.small',
+                        medium: '$profile_image.medium',
+                        full: '$profile_image.full',
+                        updated_at: '$profile_image.updated_at',
+                    },
                     pro_account: {
                         $gt: [
                             {
@@ -334,6 +339,16 @@ const getFilterWorkers = async (req, res, next) => {
 }
 
 //*v2
+const sanitizeProfileImage = (profileImage) => {
+    if (!profileImage || typeof profileImage !== 'object') return null
+    return {
+        small: profileImage.small || null,
+        medium: profileImage.medium || null,
+        full: profileImage.full || null,
+        updated_at: profileImage.updated_at || null,
+    }
+}
+
 const getInitialAccountInfo = async (req, res, next) => {
     try {
         const acc_id = req.query.accId || req.user.acc_id
@@ -363,7 +378,7 @@ const getInitialAccountInfo = async (req, res, next) => {
             allowed_origins: userInfo.origins_list || [],
             pro_account: userInfo.pro_account || [],
             profile_status: profileCompletionData?.percentage || 0,
-            profile_image: userInfo._doc.profile_image || null
+            profile_image: sanitizeProfileImage(userInfo._doc.profile_image)
         }
 
         res.status(201).json(successResponse('Account initial info', responseObj))
@@ -409,9 +424,10 @@ const createAccount = async (req, res, next) => {
         const timeSplit = req.body.current_working_time.split(':')
         const current_working_time = (timeSplit[0] * 3600) + (timeSplit[1] * 60)
 
-        // sid create
-        const thisYear = new Date().getFullYear()
-        const sid = existingUser?.sid || `AWS${thisYear}${String(await findLastNumber('last_sid')).padStart(3, '0')}`
+        // sid create: AWS + join year + 3-digit unique index (AdminModel: Staff -> last_sid)
+        const parsedJoinYear = req.body.join_date ? new Date(req.body.join_date).getFullYear() : NaN
+        const sidYear = Number.isNaN(parsedJoinYear) ? new Date().getFullYear() : parsedJoinYear
+        const sid = existingUser?.sid || `AWS${sidYear}${String(await findLastNumber('last_sid')).padStart(3, '0')}`
 
         // Create staff data
 
@@ -1107,21 +1123,131 @@ const getStaffListOriginBase = async (req, res, next) => {
                 $match: {
                     delete: { $ne: true },
                     origins_list: {
-                        $elemMatch: { $regex: regexText, $options: "i" }  // Case-insensitive match for "ttcr" at the start
+                        $elemMatch: { $regex: regexText, $options: "i" }  // Case-insensitive match for origin prefix
                     }
+                }
+            },
+            {
+                $lookup: {
+                    from: 'designations',
+                    localField: 'designation',
+                    foreignField: '_id',
+                    as: 'designationData'
                 }
             },
             {
                 $project: {
                     staff_id: '$_id',
+                    sid: '$sid',
                     full_name: { $concat: ['$first_name', ' ', '$last_name'] },
+                    designation: { $arrayElemAt: ['$designationData.designation', 0] },
                     allowed_origins: '$origins_list'
                 }
             }
         ])
 
-        res.status(200).json(successResponse('Staff list base origin list', staffList, 201))
+        res.status(200).json(successResponse('Staff list base origin list', staffList, 200))
 
+    } catch (error) {
+        next(error)
+    }
+}
+
+const getAllStaffOriginsSummary = async (req, res, next) => {
+    try {
+        const staffList = await StaffModel.aggregate([
+            {
+                $match: {
+                    delete: { $ne: true }
+                }
+            },
+            {
+                $lookup: {
+                    from: 'designations',
+                    localField: 'designation',
+                    foreignField: '_id',
+                    as: 'designationData'
+                }
+            },
+            {
+                $project: {
+                    staff_id: '$_id',
+                    sid: '$sid',
+                    full_name: { $concat: ['$first_name', ' ', '$last_name'] },
+                    designation: { $arrayElemAt: ['$designationData.designation', 0] },
+                    allowed_origins: { $ifNull: ['$origins_list', []] }
+                }
+            },
+            {
+                $sort: { full_name: 1 }
+            }
+        ])
+
+        res.status(200).json(successResponse('All staff origins summary', staffList, 200))
+    } catch (error) {
+        next(error)
+    }
+}
+
+const updateStaffOriginAccess = async (req, res, next) => {
+    try {
+        const { origin_id, accId } = req.params
+        const { add_origins = [], remove_origins = [] } = req.body
+
+        if (!accId || !origin_id) {
+            return res.status(400).json(errorResponse('Account ID and origin ID are required', 400))
+        }
+
+        const caller = await StaffModel.findOne(
+            { _id: new ObjectId(req.user.acc_id), delete: { $ne: true } },
+            'origins_list'
+        ).lean()
+        const callerOrigins = Array.isArray(caller?.origins_list) ? caller.origins_list : []
+        const callerHasDvur = callerOrigins.some((key) => String(key || '').startsWith('dvur'))
+
+        const normalizedRemove = (Array.isArray(remove_origins) ? remove_origins : [])
+            .map((key) => String(key || '').trim())
+            .filter(Boolean)
+        const normalizedAdd = (Array.isArray(add_origins) ? add_origins : [])
+            .map((key) => String(key || '').trim())
+            .filter(Boolean)
+
+        const touchesDvur = origin_id === 'dvur' ||
+            normalizedRemove.some((key) => key.startsWith('dvur')) ||
+            normalizedAdd.some((key) => key.startsWith('dvur'))
+
+        if (touchesDvur && !callerHasDvur) {
+            return res.status(403).json(errorResponse('Developer access (dvur) is required to modify developer permissions', 403))
+        }
+
+        const staff = await StaffModel.findOne({ _id: new ObjectId(accId), delete: { $ne: true } })
+        if (!staff) {
+            return res.status(404).json(errorResponse('Staff account not found', 404))
+        }
+
+        const currentOrigins = Array.isArray(staff.origins_list) ? staff.origins_list : []
+        if (!callerHasDvur && currentOrigins.includes('dvur_backup_read') && String(staff._id) !== String(req.user?.acc_id)) {
+            return res.status(403).json(errorResponse('Cannot modify origin access for a developer account', 403))
+        }
+
+        const removeSet = new Set(
+            normalizedRemove.filter((key) => callerHasDvur || !key.startsWith('dvur'))
+        )
+        const addList = normalizedAdd.filter((key) => callerHasDvur || !key.startsWith('dvur'))
+
+        const nextSet = new Set(currentOrigins.filter((key) => !removeSet.has(key)))
+        addList.forEach((key) => nextSet.add(key))
+        const nextOrigins = Array.from(nextSet)
+
+        await StaffModel.updateOne(
+            { _id: new ObjectId(accId), delete: { $ne: true } },
+            { $set: { origins_list: nextOrigins } }
+        )
+
+        res.status(200).json(successResponse('Origin access updated', {
+            staff_id: staff._id,
+            allowed_origins: nextOrigins
+        }, 200))
     } catch (error) {
         next(error)
     }
@@ -1236,7 +1362,7 @@ const getProfileImageUploadUrls = async (req, res, next) => {
 const saveProfileImage = async (req, res, next) => {
     try {
         const { accId } = req.params
-        const { small, medium, full } = req.body || {}
+        const { small, medium, full, original = null } = req.body || {}
 
         if (!ObjectId.isValid(accId)) {
             return res.status(400).json(errorResponse('Invalid account Id', 400))
@@ -1249,7 +1375,8 @@ const saveProfileImage = async (req, res, next) => {
         if (
             !s3ProfileImageService.isValidProfileImageUrl(small) ||
             !s3ProfileImageService.isValidProfileImageUrl(medium) ||
-            !s3ProfileImageService.isValidProfileImageUrl(full)
+            !s3ProfileImageService.isValidProfileImageUrl(full) ||
+            (original && !s3ProfileImageService.isValidProfileImageUrl(original))
         ) {
             return res.status(400).json(errorResponse('Invalid profile image URL for the configured S3 bucket', 400))
         }
@@ -1263,11 +1390,13 @@ const saveProfileImage = async (req, res, next) => {
         }
 
         const previousProfileImage = staff.profile_image || null
+        const updatedAt = new Date()
         const nextProfileImage = {
             small,
             medium,
             full,
-            updated_at: new Date()
+            original: original || null,
+            updated_at: updatedAt
         }
 
         await StaffModel.updateOne(
@@ -1279,7 +1408,15 @@ const saveProfileImage = async (req, res, next) => {
             s3ProfileImageService.deleteProfileImageObjects(previousProfileImage).catch(() => {})
         }
 
-        return res.status(200).json(successResponse('Profile image updated', { profile_image: nextProfileImage }))
+        // Only return watermarked variants to client; keep `original` confidential
+        return res.status(200).json(successResponse('Profile image updated', {
+            profile_image: {
+                small,
+                medium,
+                full,
+                updated_at: updatedAt
+            }
+        }))
     } catch (error) {
         next(error)
     }
@@ -1301,7 +1438,7 @@ const deleteProfileImage = async (req, res, next) => {
         const previousProfileImage = staff.profile_image || null
         await StaffModel.updateOne(
             { _id: new ObjectId(accId) },
-            { $set: { profile_image: { small: null, medium: null, full: null, updated_at: null } } }
+            { $set: { profile_image: { small: null, medium: null, full: null, original: null, updated_at: null } } }
         )
 
         if (previousProfileImage) {
@@ -1319,7 +1456,7 @@ module.exports = {
     updateSettings, getInitialAccountInfo,
     adminUpdateWorkerInfo, adminUpdateWorkerPrimaryMobile, adminUpdateWorkerMobileNumbers, adminUpdateWorkerRelative,
     adminSetWorkerBlocked, adminUpdateWorkerAppAccess, updateWorkerCommonData, getStaffStatusByOrigin, getProfileDataVerification,
-    verifyAndAddProAccount, getAllProAccounts, deactivateProAccount, getStaffListOriginBase, getFilterWorkers,
+    verifyAndAddProAccount, getAllProAccounts, deactivateProAccount, getStaffListOriginBase, getAllStaffOriginsSummary, updateStaffOriginAccess, getFilterWorkers,
     getProfileImageUploadUrls, saveProfileImage, deleteProfileImage
 
 }
