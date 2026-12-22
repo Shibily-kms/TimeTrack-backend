@@ -170,6 +170,7 @@ const getSingeStaffInfo = async (req, res, next) => {
             (userData.relative_contact?.name ? userData.relative_contact : null)
         responseData.auth_status = centralAuthInfo?.status || null
         responseData.app_access_enabled = centralAuthInfo?.app_access_enabled !== false
+        responseData.app_access_reason = centralAuthInfo?.app_access_reason || null
         responseData.profile_status = profileCompletionData.percentage
         responseData.pro_account = userData.pro_account || []
         responseData.profile_image = sanitizeProfileImage(userData._doc.profile_image)
@@ -672,32 +673,15 @@ const adminUpdateWorkerRelative = async (req, res, next) => {
     }
 }
 
-const adminSetWorkerBlocked = async (req, res, next) => {
-    try {
-        const { blocked } = req.body || {}
-        if (typeof blocked !== 'boolean') return res.status(400).json(errorResponse('Choose block or unblock', 400))
-        const worker = await StaffModel.findOne({ _id: req.params.accId, delete: { $ne: true } }, 'uuid').lean()
-        if (!worker?.uuid) return res.status(404).json(errorResponse('Linked worker account not found', 404))
-
-        const result = await centralAuthService.setWorkerBlocked({
-            workerUuid: worker.uuid,
-            blocked,
-            actorId: req.user.worker_uuid || req.user.acc_id
-        })
-        return res.status(200).json(successResponse(blocked ? 'Worker account blocked' : 'Worker account unblocked', {
-            auth_status: result.status,
-            revoked_sessions_count: result.revoked_sessions_count
-        }, 200))
-    } catch (error) {
-        return next(error)
-    }
-}
-
 const adminUpdateWorkerAppAccess = async (req, res, next) => {
     try {
         const { app_access_enabled, reason = null } = req.body || {}
         if (typeof app_access_enabled !== 'boolean') {
             return res.status(400).json(errorResponse('app_access_enabled boolean is required', 400))
+        }
+        const normalizedReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 256) : null
+        if (!app_access_enabled && !normalizedReason) {
+            return res.status(400).json(errorResponse('Please select a reason for disabling app access', 400))
         }
         const worker = await StaffModel.findOne({ _id: req.params.accId, delete: { $ne: true } }, 'uuid').lean()
         if (!worker?.uuid) return res.status(404).json(errorResponse('Linked worker account not found', 404))
@@ -705,7 +689,7 @@ const adminUpdateWorkerAppAccess = async (req, res, next) => {
         const result = await centralAuthService.updateWorkerAppAccess({
             workerUuid: worker.uuid,
             appAccessEnabled: app_access_enabled,
-            reason,
+            reason: app_access_enabled ? null : normalizedReason,
             actorId: req.user.worker_uuid || req.user.acc_id
         })
         return res.status(200).json(successResponse(
@@ -713,6 +697,7 @@ const adminUpdateWorkerAppAccess = async (req, res, next) => {
             {
                 auth_status: result.status,
                 app_access_enabled: result.app_access_enabled,
+                app_access_reason: app_access_enabled ? null : normalizedReason,
                 needs_activation: Boolean(result.needs_activation),
                 revoked_sessions_count: result.revoked_sessions_count
             },
@@ -1455,7 +1440,7 @@ module.exports = {
     createAccount, getAllStaffs, deleteStaffAccount, getSingeStaffInfo, checkUserActive,
     updateSettings, getInitialAccountInfo,
     adminUpdateWorkerInfo, adminUpdateWorkerPrimaryMobile, adminUpdateWorkerMobileNumbers, adminUpdateWorkerRelative,
-    adminSetWorkerBlocked, adminUpdateWorkerAppAccess, updateWorkerCommonData, getStaffStatusByOrigin, getProfileDataVerification,
+    adminUpdateWorkerAppAccess, updateWorkerCommonData, getStaffStatusByOrigin, getProfileDataVerification,
     verifyAndAddProAccount, getAllProAccounts, deactivateProAccount, getStaffListOriginBase, getAllStaffOriginsSummary, updateStaffOriginAccess, getFilterWorkers,
     getProfileImageUploadUrls, saveProfileImage, deleteProfileImage
 
