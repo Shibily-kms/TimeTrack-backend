@@ -172,6 +172,7 @@ const getSingeStaffInfo = async (req, res, next) => {
         responseData.app_access_enabled = centralAuthInfo?.app_access_enabled !== false
         responseData.app_access_reason = centralAuthInfo?.app_access_reason || null
         responseData.profile_status = profileCompletionData.percentage
+        responseData.phone_verification = profileCompletionData.phone_verification || null
         responseData.pro_account = userData.pro_account || []
         responseData.profile_image = sanitizeProfileImage(userData._doc.profile_image)
 
@@ -200,7 +201,7 @@ const getSingeStaffInfo = async (req, res, next) => {
 
         }
 
-        res.status(201).json(successResponse('Profile details', responseData))
+        return res.status(201).json(successResponse('Profile details', responseData))
 
     } catch (error) {
         next(error)
@@ -379,6 +380,7 @@ const getInitialAccountInfo = async (req, res, next) => {
             allowed_origins: userInfo.origins_list || [],
             pro_account: userInfo.pro_account || [],
             profile_status: profileCompletionData?.percentage || 0,
+            phone_verification: profileCompletionData?.phone_verification || null,
             profile_image: sanitizeProfileImage(userInfo._doc.profile_image)
         }
 
@@ -481,8 +483,7 @@ const createAccount = async (req, res, next) => {
 
             let centralAccount = null
             try {
-                const appAccessEnabled =
-                    typeof req.body.app_access_enabled === 'boolean' ? req.body.app_access_enabled : true
+                const appAccessEnabled = false
                 centralAccount = await centralAuthService.provisionWorkerAccount({
                     workerUuid: staffData.uuid,
                     countryCode: primaryCc,
@@ -685,6 +686,18 @@ const adminUpdateWorkerAppAccess = async (req, res, next) => {
         }
         const worker = await StaffModel.findOne({ _id: req.params.accId, delete: { $ne: true } }, 'uuid').lean()
         if (!worker?.uuid) return res.status(404).json(errorResponse('Linked worker account not found', 404))
+
+        if (app_access_enabled) {
+            const verification = await staffServices.staffDataVerificationStatus(req.params.accId)
+            if ((verification?.percentage || 0) < 100) {
+                return res.status(400).json(
+                    errorResponse(
+                        `Complete 100% of the staff profile verification (currently ${verification?.percentage || 0}%) before enabling app access`,
+                        400
+                    )
+                )
+            }
+        }
 
         const result = await centralAuthService.updateWorkerAppAccess({
             workerUuid: worker.uuid,

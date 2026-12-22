@@ -46,13 +46,17 @@ async function deliverSmsCode(recipient, otp) {
     }
 }
 
-async function deliverWhatsAppCode(recipient, otp) {
+async function deliverWhatsAppCode(recipient, otp, workerUuid) {
     const response = await sendWhatsappMessage({
         senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
-        to: { phone_number: recipient },
+        to: {
+            phone_number: recipient,
+            type: 'EMPLOYEE',
+            reference_id: workerUuid || 'CONTACT_VERIFY',
+        },
         type: 'template',
         content: { template: {
-            name: 'verify_code_1',
+            name: process.env.WA_AUTH_OTP_TEMPLATE_NAME || 'verify_code_1',
             language: { code: 'en_US' },
             components: [
                 { type: 'body', parameters: [{ type: 'text', text: otp }] },
@@ -97,9 +101,10 @@ async function requestOtp(req, res, next) {
         const otp = String(randomInt(1_000_000)).padStart(6, '0')
         const challengeId = randomUUID()
         const codeHash = hashCode(challengeId, otp)
+        const challengeKey = [accId, type, channel].join(':')
         try {
             await ContactVerification.updateOne(
-                { _id: [accId, type, channel].join(':'), resend_at: { $lte: now } },
+                { _id: challengeKey, resend_at: { $lte: now } },
                 { $set: {
                     challenge_id: challengeId, type, channel, country_code: countryCode, number, code_hash: codeHash,
                     attempts: 0, consumed: false, resend_at: new Date(now.getTime() + 90_000),
@@ -113,10 +118,18 @@ async function requestOtp(req, res, next) {
         }
 
         try {
-            const deliver = channel === 'sms' ? deliverSmsCode : deliverWhatsAppCode
-            await deliver(countryCode + number, otp)
-        } catch {
-            return res.status(502).json(errorResponse('Could not send a verification code. Wait before requesting another.', 502))
+            if (channel === 'sms') {
+                await deliverSmsCode(countryCode + number, otp)
+            } else {
+                await deliverWhatsAppCode(countryCode + number, otp, req.user.worker_uuid)
+            }
+        } catch (error) {
+            console.error('[contact-verification] OTP delivery failed:', channel, error?.message)
+            await ContactVerification.updateOne(
+                { _id: challengeKey, challenge_id: challengeId },
+                { $set: { resend_at: now } }
+            ).catch(() => {})
+            return res.status(502).json(errorResponse('Could not send a verification code. Please try again.', 502))
         }
         return res.status(201).json(successResponse('Verification code sent'))
     } catch (error) {
