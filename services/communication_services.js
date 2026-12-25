@@ -23,7 +23,12 @@ const sendWhatsappMessage = async ({ senderPhoneNumberId, to, type, content }) =
         return result
 
     } catch (error) {
-        // throw error
+        console.error(
+            '[sendWhatsappMessage] failed:',
+            error?.response?.status ?? error?.code,
+            error?.response?.data || error?.message || error?.errors?.[0]?.message || error
+        )
+        return null
     }
 }
 
@@ -55,7 +60,12 @@ const sendWhatsappBroadcastMessage = async ({ senderPhoneNumberId, broadcastNumb
         return result
 
     } catch (error) {
-        // throw error
+        console.error(
+            '[sendWhatsappBroadcastMessage] failed:',
+            error?.response?.status,
+            error?.response?.data || error?.message
+        )
+        return null
     }
 }
 

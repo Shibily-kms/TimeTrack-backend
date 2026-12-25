@@ -77,6 +77,7 @@ const staffCurrentStatus = async (req, res, next) => {
                         designation: 1,
                         first_name: { $arrayElemAt: ['$staffData.first_name', 0] },
                         last_name: { $arrayElemAt: ['$staffData.last_name', 0] },
+                        profile_image: { $arrayElemAt: ['$staffData.profile_image', 0] },
                     }
                 },
                 {
@@ -100,7 +101,7 @@ const staffCurrentStatus = async (req, res, next) => {
             res.status(201).json(successResponse('Last work actions', todayLastAction))
 
         } else {
-            const activeStaff = await StaffModel.find({ delete: { $ne: true } }, { first_name: 1, last_name: 1 }).populate('designation', 'designation')
+            const activeStaff = await StaffModel.find({ delete: { $ne: true } }, { first_name: 1, last_name: 1, profile_image: 1 }).populate('designation', 'designation')
                 .sort({ first_name: 1, last_name: 1 })
 
             const todayLeaves = await LeaveAppModel.find({
@@ -134,6 +135,7 @@ const staffCurrentStatus = async (req, res, next) => {
                         designation: 1,
                         first_name: { $arrayElemAt: ['$staff.first_name', 0] },
                         last_name: { $arrayElemAt: ['$staff.last_name', 0] },
+                        profile_image: { $arrayElemAt: ['$staff.profile_image', 0] },
                     }
                 },
                 {
@@ -175,6 +177,7 @@ const staffCurrentStatus = async (req, res, next) => {
                             "updatedAt": null,
                             "first_name": activeStaff[i].first_name,
                             "last_name": activeStaff[i].last_name,
+                            "profile_image": activeStaff[i].profile_image || null,
                             'status': 'LEAVE'
                         }
                         staffArray.push(obj)
@@ -188,6 +191,7 @@ const staffCurrentStatus = async (req, res, next) => {
                             "updatedAt": null,
                             "first_name": activeStaff[i].first_name,
                             "last_name": activeStaff[i].last_name,
+                            "profile_image": activeStaff[i].profile_image || null,
                             'status': 'PENDING'
                         }
                         staffArray.push(obj)

@@ -6,8 +6,8 @@ const { findLastNumber } = require('../helpers/id-helper')
 const { leaveLetterValidation } = require('../helpers/validation-utils');
 const communicationService = require('../services/communication_services');
 const StaffModel = require('../models/staff-model');
+const { whatsappRecipient } = require('../services/staffContacts')
 const { leaveDateTextFormate, findLeaveLetterStatus } = require('../helpers/formate-utils');
-const StaffAccountModel = require('../models/staff-account');
 
 
 const getAllForUser = async (req, res, next) => {
@@ -195,30 +195,14 @@ const applyLeave = async (req, res, next) => {
 
         // Send Whatsapp Alert
         const staffData = await StaffModel.findOne({ _id: new ObjectId(acc_id) })
-        const proAccounts = await StaffAccountModel.aggregate([
-            {
-                $match: {
-                    'pro_account.origin': 'ttcr'
-                }
-            },
-            {
-                $lookup: {
-                    from: 'staff_datas',
-                    localField: 'acc_id',
-                    foreignField: '_id',
-                    as: 'staffData'
-                }
-            },
-            {
-                $project: {
-                    whatsapp_number: { $arrayElemAt: ['$staffData.whatsapp_number', 0] }
-                }
-            }
-        ])
+        const proAccounts = await StaffModel.find({
+            delete: { $ne: true },
+            'pro_account.origin': 'ttcr'
+        }, 'primary_number secondary_number official_number').lean()
 
         await communicationService.sendWhatsappBroadcastMessage({
             senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
-            broadcastNumbers: proAccounts?.map((pro) => ({ phone_number: `${pro?.whatsapp_number?.country_code}${pro?.whatsapp_number?.number}` })),
+            broadcastNumbers: [...new Set(proAccounts.map(whatsappRecipient).filter(Boolean))].map((phone_number) => ({ phone_number })),
             type: 'template',
             content: {
                 template: {
@@ -499,8 +483,8 @@ const approveLeaveApplication = async (req, res, next) => {
         const leaveData = await LeaveAppModel.findOne({ _id: new ObjectId(_id) })
         const staffData = await StaffModel.findOne({ _id: new ObjectId(leaveData?.staff_id) })
 
-        if (staffData?.whatsapp_number?.number) {
-            const whatsapp_number = `${staffData?.whatsapp_number?.country_code}${staffData?.whatsapp_number?.number}`
+        const whatsapp_number = whatsappRecipient(staffData)
+        if (whatsapp_number) {
 
             await communicationService.sendWhatsappMessage({
                 senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,
@@ -572,8 +556,8 @@ const rejectLeaveApplication = async (req, res, next) => {
         const staffData = await StaffModel.findOne({ _id: new ObjectId(leaveData?.staff_id) })
 
 
-        if (staffData?.whatsapp_number?.number) {
-            const whatsapp_number = `${staffData?.whatsapp_number?.country_code}${staffData?.whatsapp_number?.number}`
+        const whatsapp_number = whatsappRecipient(staffData)
+        if (whatsapp_number) {
 
             await communicationService.sendWhatsappMessage({
                 senderPhoneNumberId: process.env.WA_CLOUD_API_PHONE_NUMBER_ID,

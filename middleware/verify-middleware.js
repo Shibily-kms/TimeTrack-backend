@@ -1,83 +1,67 @@
-const jwt = require('jsonwebtoken')
 const mongoose = require('mongoose');
 const ObjectId = mongoose.Types.ObjectId;
-const StaffModel = require('../models/staff-model')
-const StaffAccountModel = require('../models/staff-account')
-const DeviceLogModel = require('../models/device-logs')
-const { errorResponse } = require('../helpers/response-helper')
+const StaffModel = require('../models/staff-model');
+const { errorResponse } = require('../helpers/response-helper');
+const { createCentralJwtVerifier } = require('./verify_central_jwt');
 
-const verifyToken = async (req, res, next) => {
-    try {
-        if (!req.headers.authorization || !req.headers.authorization.startsWith('Bearer') && req.headers.authorization?.length < 20) {
-            return res.status(401).json(errorResponse('Authorization token not provided', 401))
-        }
+const centralAuthApiBase = (
+  process.env.CENTRAL_AUTH_BASE_URL ||
+  process.env.CENTRAL_AUTH_API_URL ||
+  'http://localhost:8080'
+).replace(/\/+$/, '');
 
-        const token = req.headers.authorization.split(' ')[1];
-        let decodedToken = null
-        try {
-            decodedToken = jwt.verify(token, process.env.ACCESS_TOKEN);
-        } catch (err) {
-            return res.status(401).json(errorResponse('Authorization token is expired', 401));
-        }
+const verifyToken = createCentralJwtVerifier({
+  issuer: process.env.CENTRAL_AUTH_ISSUER || 'https://auth.api.alliancewatersolutions.com',
+  audience: ['alliance-apis', 'timetrack'],
+  publicKeyPem: process.env.CENTRAL_AUTH_PUBLIC_KEY_PEM || null,
+  jwksUri: process.env.CENTRAL_AUTH_JWKS_URI || `${centralAuthApiBase}/.well-known/jwks.json`,
+  sessionCheckUrl: `${centralAuthApiBase}/v1/auth/session`,
 
-        if (!decodedToken) {
-            return res.status(401).json(errorResponse('Invalid Authorization token', 401));
-        }
+  resolveWorkerContext: async (baseUser) => {
+    const staff = await StaffModel.findOne({
+      uuid: baseUser.worker_uuid,
+      delete: { $ne: true },
+      central_auth_linked_at: { $type: 'date' },
+    }).lean();
 
-        if (Date.now() >= decodedToken.exp * 1000) {
-            return res.status(401).json(errorResponse('Authorization token is expired', 401));
-        }
-
-        // Check active user
-        const dvc_id = decodedToken.dvcId
-        const acc_id = decodedToken.accId
-        const worker_uuid = decodedToken.workerUuid
-        const user = await StaffModel.findOne({ uuid: worker_uuid, delete: { $ne: true } })
-        const device = await DeviceLogModel.findOne({ dvc_id })
-
-        if (!user || device?.terminated) {
-            return res.status(401).json(errorResponse('Invalid Authorization token', 401));
-        } else if (!device) {
-            return res.status(403).json(errorResponse('Invalid Authorization token', 403));
-        }
-
-        // Update Active Time
-        await DeviceLogModel.updateOne({ dvc_id }, { $set: { last_active: new Date() } })
-
-        req.user = {
-            acc_id: acc_id,
-            dvc_id: dvc_id,
-            worker_uuid: worker_uuid
-        };
-        next();
-    } catch (error) {
-        throw error
+    if (!staff) {
+      return false;
     }
-}
+
+    return {
+      acc_id: String(staff._id),
+      dvc_id: baseUser.session_id,
+      worker_uuid: staff.uuid,
+    };
+  },
+});
 
 const verifyOrigin = (acCodes = []) => {
-    return async (req, res, next) => {
-        try {
+  return async (req, res, next) => {
+    try {
+      if (!Array.isArray(acCodes) || acCodes.length === 0) {
+        throw Error('Access origin code not provided');
+      }
 
-            if (!acCodes[0] && typeof acCodes !== 'object') {
-                throw Error('Access origin code not provided')
-            }
+      const worker = await StaffModel.findOne({
+        _id: new ObjectId(req.user.acc_id),
+        delete: { $ne: true },
+        central_auth_linked_at: { $type: 'date' },
+      }, 'origins_list').lean();
 
-            const accountData = await StaffAccountModel.findOne({ acc_id: new ObjectId(req.user.acc_id), dropped_account: { $ne: true } })
+      if (!worker) {
+        return res.status(404).json(errorResponse('Invalid User Id', 404));
+      }
 
-            if (!accountData) {
-                return res.status(404).json(errorResponse('Invalid User Id', 404));
-            }
-
-            if (acCodes.some(key => accountData.allowed_origins.includes(key))) {
-                next()
-            } else {
-                return res.status(404).json(errorResponse('Origin access denied ', 404))
-            }
-        } catch (error) {
-            throw error
-        }
+      if (acCodes.some((key) => worker.origins_list?.includes(key))) {
+        next();
+      } else {
+        return res.status(404).json(errorResponse('Origin access denied ', 404));
+      }
+    } catch (error) {
+      next(error);
     }
-}
+  };
+};
 
-module.exports = { verifyToken, verifyOrigin } 
+module.exports = { verifyToken, verifyOrigin };
