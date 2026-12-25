@@ -1,16 +1,98 @@
 const mongoose = require('mongoose');
 const ObjectId = mongoose.Types.ObjectId;
 const StaffModel = require('../models/staff-model')
-const StaffAccountModel = require('../models/staff-account')
 const StaffWorksModel = require('../models/staff_works_model')
 const DesignationModel = require('../models/designation_models')
-const bcrypt = require('bcrypt');
 const { successResponse, errorResponse } = require('../helpers/response-helper')
 const { schedulerFunction } = require('../controllers/auto-fun-controller');
-const { findStaffByPrimaryNumber } = require('../services/staffServices');
+const { findStaffByPrimaryNumber, normalizeCountryCode } = require('../services/staffServices');
 const { YYYYMMDDFormat } = require('../helpers/dateUtils');
 const staffServices = require('../services/staffServices');
+const { MOBILE_FIELDS, sameNumber, whatsappVerification, whatsappRecipient } = require('../services/staffContacts')
+const centralAuthService = require('../services/central_auth_services');
 const { findLastNumber } = require('../helpers/id-helper');
+const s3ProfileImageService = require('../services/s3ProfileImageService');
+
+const stripCountryCodePlus = (cc, fallback = '') => {
+    const clean = String(cc || fallback).trim().replace(/^\++/, '').replace(/\D/g, '')
+    return clean || fallback
+}
+
+const sanitizeContactCountryCode = (contactObj) => {
+    if (!contactObj || typeof contactObj !== 'object') return contactObj
+    const plain = typeof contactObj.toObject === 'function' ? contactObj.toObject() : { ...contactObj }
+    if (plain?.country_code != null) {
+        plain.country_code = stripCountryCodePlus(plain.country_code, plain.number ? '91' : '')
+    }
+    return plain
+}
+
+function parseStaffPhone(contact) {
+    const countryCode = String(contact?.country_code || '91').trim().replace(/^\+/, '')
+    const number = typeof contact?.number === 'string' ? contact.number.trim() : ''
+    if (!/^[1-9]\d{0,2}$/.test(countryCode) || !/^\d{7,14}$/.test(number) ||
+        countryCode.length + number.length > 15) return null
+    return { country_code: countryCode, number }
+}
+
+const PRIMARY_RELATIVE_RELATIONSHIPS = ['Spouse', 'Father', 'Mother', 'Son/Daughter', 'Brother/Sister', 'Guardian', 'Other']
+const SECONDARY_RELATIVE_RELATIONSHIPS = ['Spouse', 'Father', 'Mother', 'Son/Daughter', 'Brother/Sister', 'Guardian', 'Friend/Colleague', 'Other']
+
+function parseRelativeContact(contact, forcedType = null) {
+    const type = forcedType || (contact?.type === 'secondary' ? 'secondary' : 'primary')
+    const name = typeof contact?.name === 'string' ? contact.name.trim() : ''
+    const relationship = typeof contact?.relationship === 'string' ? contact.relationship.trim() : ''
+    const phone = parseStaffPhone(contact)
+    if (!name || name.length > 100 || !relationship || relationship.length > 50 || !phone) {
+        return null
+    }
+    return { type, name, relationship, ...phone }
+}
+
+function parseRelativeContacts(relativeContacts, legacyContact) {
+    if (Array.isArray(relativeContacts) && relativeContacts.length > 0) {
+        const byType = new Map()
+        for (const item of relativeContacts) {
+            const parsed = parseRelativeContact(item)
+            if (!parsed) {
+                return { error: 'Enter full name, relationship, and a valid mobile number for each relative contact' }
+            }
+            if (byType.has(parsed.type)) {
+                return { error: `Duplicate ${parsed.type} relative contact` }
+            }
+            byType.set(parsed.type, parsed)
+        }
+        return { contacts: Array.from(byType.values()), error: null }
+    }
+    if (legacyContact && (legacyContact.name || legacyContact.number)) {
+        const parsed = parseRelativeContact(legacyContact, 'primary')
+        if (!parsed) {
+            return { error: 'Enter the relative’s full name, relationship, and a valid mobile number' }
+        }
+        return { contacts: [parsed], error: null }
+    }
+    return { contacts: [], error: null }
+}
+
+function normalizeRelativeContacts(userData) {
+    const list = Array.isArray(userData?.relative_contacts)
+        ? userData.relative_contacts
+            .map((item) => {
+                const plain = typeof item?.toObject === 'function' ? item.toObject() : item
+                return plain && (plain.name || plain.number)
+                    ? { ...plain, type: plain.type === 'secondary' ? 'secondary' : 'primary' }
+                    : null
+            })
+            .filter(Boolean)
+        : []
+    if (list.length > 0) return list
+    const legacy = userData?.relative_contact
+    if (legacy && (legacy.name || legacy.number)) {
+        const plain = typeof legacy.toObject === 'function' ? legacy.toObject() : legacy
+        return [{ ...plain, type: 'primary' }]
+    }
+    return []
+}
 
 
 
@@ -25,12 +107,13 @@ const checkUserActive = async (req, res, next) => {
         const designation_details = await DesignationModel.findById({ _id: user.designation }, { delete: 0, name: 0, updatedAt: 0, __v: 0, createdAt: 0 })
 
         const activeData = {
+            worker_uuid: user?.uuid || null,
             sid: user?.sid,
             first_name: user._doc.first_name,
             last_name: user._doc.last_name,
             designation: designation_details,
             dob: user._doc.dob,
-            profile_image: user._doc?.profile_image || null,
+            profile_image: sanitizeProfileImage(user._doc?.profile_image),
             status: user._doc.delete ? 'Left' : 'Active',
             punch_type: user._doc.punch_type,
             auto_punch_out: user._doc.auto_punch_out,
@@ -49,14 +132,21 @@ const getSingeStaffInfo = async (req, res, next) => {
         const acc_id = req.params.accId
         const { initial, profession } = req.query
         const userData = await StaffModel.findOne({ _id: new ObjectId(acc_id) }).populate('designation', 'designation')
-        const accountData = await StaffAccountModel.findOne({ acc_id: new ObjectId(acc_id) })
+        if (!userData) return res.status(404).json(errorResponse('Invalid account Id', 404))
         const profileCompletionData = await staffServices.staffDataVerificationStatus(acc_id)
 
 
         const responseData = {}
 
+        const linkedWorkerUuid = userData.uuid || null
+        let centralAuthInfo = null
+        if (linkedWorkerUuid && centralAuthService.isCentralAuthEnabled()) {
+            centralAuthInfo = await centralAuthService.getWorkerAuthDetails(linkedWorkerUuid)
+        }
+
         // from user Data
         responseData._id = userData._doc._id
+        responseData.worker_uuid = linkedWorkerUuid
         responseData.sid = userData._doc.sid
         responseData.first_name = userData._doc.first_name
         responseData.last_name = userData._doc.last_name
@@ -65,15 +155,26 @@ const getSingeStaffInfo = async (req, res, next) => {
         responseData.delete = userData._doc.delete || false
         responseData.designation = userData._doc.designation.designation || null
         responseData.designation_id = userData._doc.designation._id
-        responseData.secondary_number = userData._doc.secondary_number
-        responseData.whatsapp_number = userData._doc.whatsapp_number
-
-        // from account data
-        responseData.primary_number = accountData._doc.primary_number
-
-        // from other
+        for (const type of MOBILE_FIELDS) {
+            const contact = type === 'primary_number'
+                ? staffServices.resolvePrimaryNumber(userData.primary_number, centralAuthInfo)
+                : sanitizeContactCountryCode(userData[type])
+            responseData[type] = contact?.number ? {
+                ...contact,
+                wa_verified: sameNumber(contact, userData[type]) ? whatsappVerification(userData, type) : null
+            } : null
+        }
+        const relativeContacts = normalizeRelativeContacts(userData)
+        responseData.relative_contacts = relativeContacts
+        responseData.relative_contact = relativeContacts.find((item) => item.type === 'primary') ||
+            (userData.relative_contact?.name ? userData.relative_contact : null)
+        responseData.auth_status = centralAuthInfo?.status || null
+        responseData.app_access_enabled = centralAuthInfo?.app_access_enabled !== false
+        responseData.app_access_reason = centralAuthInfo?.app_access_reason || null
         responseData.profile_status = profileCompletionData.percentage
-        responseData.pro_account = accountData._doc.pro_account
+        responseData.phone_verification = profileCompletionData.phone_verification || null
+        responseData.pro_account = userData.pro_account || []
+        responseData.profile_image = sanitizeProfileImage(userData._doc.profile_image)
 
         if (profession) {
             responseData.current_salary = userData._doc.current_salary
@@ -82,7 +183,6 @@ const getSingeStaffInfo = async (req, res, next) => {
             responseData.balance_CF = userData._doc.balance_CF
             responseData.punch_type = userData._doc.punch_type
             responseData.auto_punch_out = userData._doc.auto_punch_out
-            responseData.official_number = userData._doc.official_number
             responseData.join_date = userData._doc.join_date
             responseData.work_mode = userData._doc.work_mode
             responseData.e_type = userData._doc.e_type
@@ -93,47 +193,19 @@ const getSingeStaffInfo = async (req, res, next) => {
         if (!initial) {
             responseData.address = userData._doc.address
             responseData.blood_group = userData._doc.blood_group
-            responseData.whatsapp_number = userData._doc.whatsapp_number
-            responseData.last_tp_changed = accountData._doc.last_tp_changed
-            responseData.email_address = accountData._doc.email_address
+            responseData.last_tp_changed =
+                centralAuthInfo?.credential_meta?.password_changed_at ||
+                centralAuthInfo?.credential_meta?.password_set_at ||
+                null
+            responseData.email_address = userData.email_address
 
         }
 
-        res.status(201).json(successResponse('Profile details', responseData))
+        return res.status(201).json(successResponse('Profile details', responseData))
 
     } catch (error) {
         next(error)
     }
-}
-
-const updateProfile = async (req, res, next) => {
-    const { staff_id, ...data } = req.body
-
-    if (!staff_id || !data.address || !data.place || !data.post || !data.district || !data.pin_code || !data.email_id) {
-        return res.status(409).json(errorResponse('Request body is missing', 409))
-    }
-
-    const updateData = await StaffModel.updateOne({ _id: new ObjectId(staff_id) }, {
-        $set: {
-            'address.address': data.address,
-            'address.place': data.place,
-            'address.post': data.post,
-            'address.pin_code': data.pin_code,
-            'address.district': data.district,
-            'address.state': data.state,
-            'email_id': data.email_id,
-            'gender': data.gender,
-            'contact2': data.contact2,
-            'whatsapp': data.whatsapp,
-        }
-    })
-
-    if (!updateData?.modifiedCount) {
-        return res.status(404).json(errorResponse('Invalid staff Id', 404))
-    }
-
-    res.status(201).json(successResponse('Updated'))
-
 }
 
 const getAllStaffs = async (req, res, next) => {
@@ -152,7 +224,7 @@ const getAllStaffs = async (req, res, next) => {
         if (!nameOnly) {
             projectStage = {
                 sid: 1,
-                primary_number: { $arrayElemAt: ['$accData.primary_number', 0] },
+                primary_number: 1,
                 current_salary: 1,
                 current_working_days: 1,
                 current_working_time: 1,
@@ -166,7 +238,7 @@ const getAllStaffs = async (req, res, next) => {
         if (originList === 'Yes') {
             projectStage = {
                 ...projectStage,
-                allowed_origins: { $arrayElemAt: ["$accData.allowed_origins", 0] }
+                allowed_origins: '$origins_list'
             }
         }
 
@@ -183,14 +255,6 @@ const getAllStaffs = async (req, res, next) => {
                 }
             },
             {
-                $lookup: {
-                    from: 'staff_accounts',
-                    localField: '_id',
-                    foreignField: 'acc_id',
-                    as: 'accData'
-                }
-            },
-            {
                 $project: {
                     first_name: 1, last_name: 1,
                     worker_uuid: '$uuid',
@@ -200,12 +264,18 @@ const getAllStaffs = async (req, res, next) => {
                     delete: 1,
                     deleteReason: 1,
                     createdAt: 1,
+                    profile_image: {
+                        small: '$profile_image.small',
+                        medium: '$profile_image.medium',
+                        full: '$profile_image.full',
+                        updated_at: '$profile_image.updated_at',
+                    },
                     pro_account: {
                         $gt: [
                             {
                                 $size: {
                                     $filter: {
-                                        input: { $ifNull: [{ $getField: { field: "pro_account", input: { $arrayElemAt: ["$accData", 0] } } }, []] },
+                                        input: { $ifNull: ["$pro_account", []] },
                                         as: "item",
                                         cond: { $eq: ["$$item.origin", "ttcr"] }
                                     }
@@ -225,7 +295,14 @@ const getAllStaffs = async (req, res, next) => {
 
         ])
 
-        res.status(201).json(successResponse('Staff account list', staffList))
+        const cleanStaffList = staffList.map((item) => ({
+            ...item,
+            ...(item.primary_number
+                ? { primary_number: sanitizeContactCountryCode(item.primary_number) }
+                : {})
+        }))
+
+        res.status(201).json(successResponse('Staff account list', cleanStaffList))
 
     } catch (error) {
         next(error)
@@ -243,23 +320,15 @@ const getFilterWorkers = async (req, res, next) => {
                 }
             },
             {
-                $lookup: {
-                    from: 'staff_accounts',
-                    localField: '_id',
-                    foreignField: 'acc_id',
-                    as: 'accData'
-                }
-            },
-            {
                 $match: {
-                    'accData.allowed_origins': { $in: origins?.split(',') || [] }
+                    origins_list: { $in: origins?.split(',') || [] }
                 }
             },
             {
                 $project: {
                     full_name: { $concat: ["$first_name", " ", "$last_name"] },
                     worker_uuid: '$uuid',
-                    origins: { $arrayElemAt: ['$accData.allowed_origins', 0] }
+                    origins: '$origins_list'
                 }
             }
         ])
@@ -271,34 +340,17 @@ const getFilterWorkers = async (req, res, next) => {
     }
 }
 
-const newPassword = async (req, res, next) => {
-    try {
-        const { country_code, mobile_number, newPass } = req.body
-
-        if (!country_code || !mobile_number || !newPass) {
-            return res.status(409).json(errorResponse('Request body is missing', 409))
-        }
-
-        const hashedPassword = await bcrypt.hash(newPass, 10);
-        await StaffAccountModel.updateOne({
-            'primary_number.country_code': country_code,
-            'primary_number.number': mobile_number,
-            dropped_account: { $ne: true }
-        }, {
-            $set: {
-                text_password: hashedPassword,
-                last_tp_changed: new Date()
-            }
-        })
-
-        res.status(201).json(successResponse('Password change success'))
-
-    } catch (error) {
-        next(error)
+//*v2
+const sanitizeProfileImage = (profileImage) => {
+    if (!profileImage || typeof profileImage !== 'object') return null
+    return {
+        small: profileImage.small || null,
+        medium: profileImage.medium || null,
+        full: profileImage.full || null,
+        updated_at: profileImage.updated_at || null,
     }
 }
 
-//*v2
 const getInitialAccountInfo = async (req, res, next) => {
     try {
         const acc_id = req.query.accId || req.user.acc_id
@@ -308,12 +360,13 @@ const getInitialAccountInfo = async (req, res, next) => {
             return res.status(409).json(errorResponse('Request query is missing', 409))
         }
 
-        const accountInfo = await StaffAccountModel.findOne({ acc_id: new ObjectId(acc_id) })
         const userInfo = await StaffModel.findOne({ _id: new ObjectId(acc_id) }).populate('designation', 'designation')
+        if (!userInfo || userInfo.delete) return res.status(404).json(errorResponse('Invalid account Id', 404))
         const profileCompletionData = await staffServices.staffDataVerificationStatus(acc_id)
 
         const responseObj = {
             acc_id: acc_id,
+            worker_uuid: userInfo.uuid || null,
             dvc_id: dvc_id || null,
             first_name: userInfo._doc.first_name,
             last_name: userInfo._doc.last_name,
@@ -324,148 +377,15 @@ const getInitialAccountInfo = async (req, res, next) => {
             punch_type: userInfo._doc.punch_type,
             auto_punch_out: userInfo._doc.auto_punch_out || null,
             delete: userInfo._doc.delete || false,
-            allowed_origins: accountInfo._doc.allowed_origins || [],
-            pro_account: accountInfo?.pro_account,
-            profile_status: profileCompletionData?.percentage || 0
+            allowed_origins: userInfo.origins_list || [],
+            pro_account: userInfo.pro_account || [],
+            profile_status: profileCompletionData?.percentage || 0,
+            phone_verification: profileCompletionData?.phone_verification || null,
+            profile_image: sanitizeProfileImage(userInfo._doc.profile_image)
         }
 
         res.status(201).json(successResponse('Account initial info', responseObj))
 
-    } catch (error) {
-        next(error)
-    }
-}
-
-const updateWorkerAddress = async (req, res, next) => {
-    try {
-
-        const { gender, ...address } = req.body
-        const acc_id = req.params.accId
-
-        if (!gender || !address.place || !address.post || !address.state || !address.country) {
-            return res.status(409).json(errorResponse('Request body is missing', 409))
-        }
-
-        const userData = await StaffModel.findOne({ _id: new ObjectId(acc_id), delete: { $ne: true } })
-
-        if (!userData) {
-            return res.status(404).json(errorResponse('Invalid account Id', 404))
-        }
-
-        await StaffModel.updateOne({ _id: new ObjectId(acc_id) }, {
-            $set: {
-                gender: gender,
-                blood_group: req.body.blood_group || null,
-                'address.address': address.address || null,
-                'address.place': address.place || null,
-                'address.post': address.post || null,
-                'address.pin_code': address.pin_code || null,
-                'address.district': address.district || null,
-                'address.state': address.state || null,
-                'address.country': address.country || null,
-            }
-        })
-
-        res.status(201).json(successResponse('Address updated'))
-
-    } catch (error) {
-        next(error)
-    }
-}
-
-const updateWorkerContact = async (req, res, next) => {
-    try {
-
-        const { type, contact } = req.body
-        const acc_id = req.params.accId
-
-        if (!type || !contact) {
-            return res.status(409).json(errorResponse('Request body is missing', 409))
-        }
-
-        const userData = await StaffModel.findOne({ _id: new ObjectId(acc_id), delete: { $ne: true } })
-        const accountData = await StaffAccountModel.findOne({ acc_id: new ObjectId(acc_id), dropped_account: { $ne: true } })
-
-        if (!userData || !accountData) {
-            return res.status(404).json(errorResponse('Invalid account Id', 404))
-        }
-
-        // Primary number and secondary number match validation
-        if (type === 'primary_number' && userData._doc.secondary_number.country_code === contact.country_code
-            && userData._doc.secondary_number.number === contact.number
-        ) {
-            return res.status(400).json(errorResponse('The Primary and Secondary numbers cannot be the same.', 400))
-        }
-
-        if (type === 'secondary_number' && accountData._doc.primary_number.country_code === contact.country_code
-            && accountData._doc.primary_number.number === contact.number
-        ) {
-            return res.status(400).json(errorResponse('The Primary and Secondary numbers cannot be the same.', 400))
-        }
-
-        // Check the primary number is Unique
-        if (type === 'primary_number') {
-            const accountValidation = await StaffAccountModel.findOne({
-                'primary_number.country_code': contact.country_code,
-                'primary_number.number': contact.number,
-                dropped_account: { $ne: true }
-            })
-
-            if (accountValidation && accountValidation._doc.acc_id != acc_id) {
-                return res.status(400).json(errorResponse('This primary number is currently used by another contact.', 400))
-            }
-        }
-
-        // Update
-
-        if (type === 'primary_number' || type === 'email_address') {
-            await StaffAccountModel.updateOne({ acc_id: new ObjectId(acc_id) }, {
-                $set: {
-                    [type]: contact
-                }
-            })
-        } else {
-            await StaffModel.updateOne({ _id: new ObjectId(acc_id) }, {
-                $set: {
-                    [type]: contact
-                }
-            })
-        }
-
-        res.status(201).json(successResponse('Contact updated'))
-
-    } catch (error) {
-        next(error)
-    }
-}
-
-const removeWorkerContact = async (req, res, next) => {
-    try {
-        const { type } = req.query
-        const acc_id = req.params.accId
-
-        if (!type) {
-            return res.status(409).json(errorResponse('Request query is missing', 409))
-        }
-
-        const userData = await StaffModel.findOne({ _id: new ObjectId(acc_id), delete: { $ne: true } })
-        const accountData = await StaffAccountModel.findOne({ acc_id: new ObjectId(acc_id), dropped_account: { $ne: true } })
-
-        if (!userData || !accountData) {
-            return res.status(404).json(errorResponse('Invalid account Id', 404))
-        }
-
-        if (!['secondary_number', 'official_number'].includes(type)) {
-            return res.status(404).json(errorResponse('Can not remove this type number', 404))
-        }
-
-        await StaffModel.updateOne({ _id: new ObjectId(acc_id) }, {
-            $set: {
-                [type]: {}
-            }
-        })
-
-        res.status(201).json(successResponse('Contact Removed'))
     } catch (error) {
         next(error)
     }
@@ -479,20 +399,38 @@ const createAccount = async (req, res, next) => {
             return res.status(409).json(errorResponse('Request body is missing', 409))
         }
 
-        let existingUser = await findStaffByPrimaryNumber(primary_number?.country_code, primary_number?.number)
-        if (existingUser) {
+        const primary = parseStaffPhone(primary_number)
+        const secondary = req.body.secondary_number?.number ? parseStaffPhone(req.body.secondary_number) : null
+        const official = req.body.official_number?.number ? parseStaffPhone(req.body.official_number) : null
+        if (!primary || (req.body.secondary_number?.number && !secondary) || (req.body.official_number?.number && !official)) {
+            return res.status(400).json(errorResponse('Enter a valid mobile number', 400))
+        }
+        if (sameNumber(primary, secondary)) {
+            return res.status(400).json(errorResponse('The primary and secondary numbers cannot be the same', 400))
+        }
+        const { country_code: primaryCc, number: primaryMobile } = primary
+        const parsedRelatives = parseRelativeContacts(req.body.relative_contacts, req.body.relative_contact)
+        if (parsedRelatives.error) {
+            return res.status(400).json(errorResponse(parsedRelatives.error, 400))
+        }
+        const primaryRelative = parsedRelatives.contacts.find((item) => item.type === 'primary') || null
+
+        if (!centralAuthService.isCentralAuthEnabled()) return res.status(503).json(errorResponse('Central Auth is required to create workers', 503))
+        const existingUser = await findStaffByPrimaryNumber(primaryCc, primaryMobile)
+        if (existingUser && (existingUser.central_auth_linked_at || existingUser.first_name !== first_name ||
+            existingUser.last_name !== last_name || existingUser.dob !== dob ||
+            String(existingUser.designation) !== String(designation))) {
             return res.status(409).json(errorResponse('This Primary number already exists', 409))
         }
 
         // work time convert
         const timeSplit = req.body.current_working_time.split(':')
-        current_working_time = (timeSplit[0] * 3600) + (timeSplit[1] * 60)
+        const current_working_time = (timeSplit[0] * 3600) + (timeSplit[1] * 60)
 
-        // sid create
-        const thisYear = new Date().getFullYear()
-        let lastNumber = await findLastNumber('last_sid')
-        lastNumber = String(lastNumber).padStart(3, '0');
-        const sid = `AWS${thisYear}${lastNumber}`
+        // sid create: AWS + join year + 3-digit unique index (AdminModel: Staff -> last_sid)
+        const parsedJoinYear = req.body.join_date ? new Date(req.body.join_date).getFullYear() : NaN
+        const sidYear = Number.isNaN(parsedJoinYear) ? new Date().getFullYear() : parsedJoinYear
+        const sid = existingUser?.sid || `AWS${sidYear}${String(await findLastNumber('last_sid')).padStart(3, '0')}`
 
         // Create staff data
 
@@ -518,62 +456,70 @@ const createAccount = async (req, res, next) => {
             balance_CF: 0,
             punch_type: 'scanner',
             blood_group: req.body.blood_group || null,
-            secondary_number: req.body.secondary_number?.number ?
-                {
-                    country_code: req.body.secondary_number?.country_code || '',
-                    number: req.body.secondary_number?.number || ''
-                } : undefined,
-            official_number: req.body.official_number?.number ?
-                {
-                    country_code: req.body.official_number?.country_code || '',
-                    number: req.body.official_number?.number || ''
-                } : undefined,
-            whatsapp_number: req.body.whatsapp_number?.number ?
-                {
-                    country_code: req.body.whatsapp_number?.country_code || '',
-                    number: req.body.whatsapp_number?.number || ''
-                } : undefined,
+            primary_number: { ...primary, verified: null, wa_verified: null },
+            ...(parsedRelatives.contacts.length ? { relative_contacts: parsedRelatives.contacts } : {}),
+            ...(primaryRelative ? { relative_contact: primaryRelative } : {}),
+            secondary_number: secondary ? { ...secondary, verified: null, wa_verified: null } : undefined,
+            official_number: official ? { ...official, verified: null, wa_verified: null } : undefined,
             join_date: req.body.join_date || '',
             work_mode: req.body.work_mode || '',
-            e_type: req.body.e_type || ''
+            e_type: req.body.e_type || '',
+            email_address: req.body.email_id ? { mail: req.body.email_id } : undefined
         }
-        const staffData = await StaffModel.create(staffObj)
+        const staffData = existingUser || await StaffModel.create(staffObj)
 
         if (staffData) {
             //update Designation
             const addDesignation = await DesignationModel.findOneAndUpdate(
                 { _id: designation },
-                { $push: { name: staffData._id } },
+                { $addToSet: { name: staffData._id } },
                 { new: true }
             );
 
             if (!addDesignation) {
-                await StaffModel.deleteOne({ _id: new ObjectId(staffData._id) })
+                if (!existingUser) await StaffModel.deleteOne({ _id: staffData._id })
                 return res.status(409).json(errorResponse('Invalid designation Id'))
             }
 
-
-            // Set Password
-            const text_password = dob.replace(/-/g, "")
-            const hashedPassword = await bcrypt.hash(text_password, 10);
-
-            // create Account
-            const accountObj = {
-                acc_id: new ObjectId(staffData._id),
-                worker_uuid: staffData?.uuid,
-                primary_number: {
-                    country_code: req.body.primary_number?.country_code || '',
-                    number: req.body.primary_number?.number || ''
-                },
-                email_address: {
-                    mail: req.body.email_id
-                },
-                allowed_origins: [],
-                text_password: hashedPassword
+            let centralAccount = null
+            try {
+                const appAccessEnabled = false
+                centralAccount = await centralAuthService.provisionWorkerAccount({
+                    workerUuid: staffData.uuid,
+                    countryCode: primaryCc,
+                    mobileNumber: primaryMobile,
+                    channel: req.body.otp_channel || 'SMS',
+                    appAccessEnabled,
+                    timetrackAccId: staffData._id,
+                    staffSid: sid,
+                    actorId: req.user?.worker_uuid || req.user?.acc_id || 'timetrack-hr',
+                    idempotencyKey: `tt-acc-${staffData._id}`
+                })
+            } catch (authErr) {
+                // Keep the same worker identity if Central Auth may have saved the account.
+                if (!existingUser && [400, 409].includes(authErr.statusCode)) {
+                    await Promise.all([
+                        StaffModel.deleteOne({ _id: staffData._id, central_auth_linked_at: { $exists: false } }),
+                        DesignationModel.updateOne({ _id: designation }, { $pull: { name: staffData._id } })
+                    ])
+                }
+                return res.status(authErr.statusCode || 502).json(
+                    errorResponse(authErr.message || 'Central Auth provisioning failed', authErr.statusCode || 502)
+                )
             }
-            await StaffAccountModel.create(accountObj)
 
-            res.status(201).json(successResponse('Account created', { acc_id: staffData._id }))
+
+            if (centralAccount?.worker_uuid !== staffData.uuid) {
+                return res.status(502).json(errorResponse('Central Auth did not confirm the worker identity', 502))
+            }
+            await StaffModel.updateOne({ _id: staffData._id }, { $set: { central_auth_linked_at: new Date() } })
+            return res.status(201).json(successResponse('Account created', {
+                acc_id: staffData._id,
+                sid,
+                worker_uuid: staffData.uuid,
+                auth_status: centralAccount?.status || 'PENDING',
+                app_access_enabled: centralAccount?.app_access_enabled !== false
+            }))
 
         } else {
             throw Error('Unknown error')
@@ -586,7 +532,8 @@ const createAccount = async (req, res, next) => {
 
 const adminUpdateWorkerInfo = async (req, res, next) => {
     try {
-        let { _id, first_name, last_name, gender, dob, designation_id, sid,
+        const _id = req.params.accId
+        let { first_name, last_name, gender, dob, designation_id, sid,
             current_salary, current_working_days, current_working_time } = req.body
 
         if (!_id || !first_name || !last_name || !gender || !designation_id || !dob || !current_working_time || !sid) {
@@ -597,9 +544,21 @@ const adminUpdateWorkerInfo = async (req, res, next) => {
         current_working_time = (timeSplit[0] * 3600) + (timeSplit[1] * 60)
 
         const staff = await StaffModel.findOne({ _id: new ObjectId(_id), delete: { $ne: true } })
+        if (!staff) return res.status(404).json(errorResponse('Invalid account Id', 404))
+
+        const contactUpdates = {}
+        if (Object.hasOwn(req.body, 'email_address')) {
+            const mail = req.body.email_address?.mail ?? ''
+            if (typeof mail !== 'string' || (mail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail.trim()))) {
+                return res.status(400).json(errorResponse('Enter a valid email address', 400))
+            }
+            if (mail.trim() !== (staff.email_address?.mail || '')) {
+                contactUpdates.email_address = { mail: mail.trim(), verified: null }
+            }
+        }
 
         // Update in StaffData DB
-        await StaffModel.updateOne({ _id: new ObjectId(_id) }, {
+        const updated = await StaffModel.updateOne({ _id, delete: { $ne: true }, updatedAt: staff.updatedAt }, {
             $set: {
                 sid: sid,
                 first_name,
@@ -613,15 +572,20 @@ const adminUpdateWorkerInfo = async (req, res, next) => {
                 'address.pin_code': req.body.pin_code,
                 'address.district': req.body.district,
                 'address.state': req.body.state,
+                'address.country': req.body.country,
                 current_salary,
                 current_working_days,
                 current_working_time,
                 join_date: req.body.join_date,
                 work_mode: req.body.work_mode,
                 e_type: req.body.e_type,
-                blood_group: req.body.blood_group
+                blood_group: req.body.blood_group,
+                ...contactUpdates
             }
         })
+        if (!updated.matchedCount) {
+            return res.status(409).json(errorResponse('Worker details changed. Reload and try again.', 409))
+        }
 
         if (staff && staff.designation != designation_id) {
             // Pull
@@ -638,10 +602,122 @@ const adminUpdateWorkerInfo = async (req, res, next) => {
             })
         }
 
-        res.status(201).json(successResponse('Profile updated'))
+        res.status(201).json(successResponse('Profile updated', contactUpdates))
 
     } catch (error) {
         next(error)
+    }
+}
+
+const adminUpdateWorkerMobileNumbers = async (req, res, next) => {
+    try {
+        const filter = { _id: req.params.accId, delete: { $ne: true } }
+        const staff = await StaffModel.findOne(filter).lean()
+        if (!staff) return res.status(404).json(errorResponse('Invalid account Id', 404))
+
+        const changes = {}
+        for (const type of ['secondary_number', 'official_number']) {
+            if (!Object.hasOwn(req.body || {}, type)) continue
+            const supplied = req.body[type]
+            const phone = supplied === null ? null : parseStaffPhone(supplied)
+            if (supplied !== null && !phone) return res.status(400).json(errorResponse('Enter a valid mobile number', 400))
+            if (type === 'secondary_number' && sameNumber(phone, staff.primary_number)) {
+                return res.status(400).json(errorResponse('The primary and secondary numbers cannot be the same', 400))
+            }
+            if (sameNumber(phone, staff[type]) || (!phone && !staff[type]?.number)) continue
+            changes[type] = phone ? { ...phone, verified: null, wa_verified: null } : null
+        }
+        if (Object.keys(changes).length) {
+            const result = await StaffModel.updateOne({ ...filter, updatedAt: staff.updatedAt }, { $set: changes })
+            if (!result.matchedCount) {
+                return res.status(409).json(errorResponse('Worker details changed. Reload and try again.', 409))
+            }
+        }
+        return res.status(200).json(successResponse('Mobile numbers updated', changes, 200))
+    } catch (error) {
+        return next(error)
+    }
+}
+
+const adminUpdateWorkerRelative = async (req, res, next) => {
+    try {
+        const relative = parseRelativeContact(req.body)
+        if (!relative) {
+            return res.status(400).json(errorResponse('Enter full name, relationship, and a valid mobile number', 400))
+        }
+        const staff = await StaffModel.findOne(
+            { _id: req.params.accId, delete: { $ne: true } },
+            'relative_contact relative_contacts'
+        )
+        if (!staff) return res.status(404).json(errorResponse('Invalid account Id', 404))
+
+        const existing = normalizeRelativeContacts(staff).filter((item) => item.type !== relative.type)
+        const updatedContacts = [
+            ...existing,
+            relative
+        ].sort((a, b) => (a.type === 'primary' ? -1 : b.type === 'primary' ? 1 : 0))
+        const primaryRelative = updatedContacts.find((item) => item.type === 'primary') || null
+
+        const updateFields = { relative_contacts: updatedContacts }
+        if (primaryRelative) updateFields.relative_contact = primaryRelative
+
+        await StaffModel.updateOne(
+            { _id: req.params.accId, delete: { $ne: true } },
+            { $set: updateFields }
+        )
+        return res.status(200).json(successResponse('Relative contact saved', {
+            relative_contacts: updatedContacts,
+            relative_contact: primaryRelative
+        }, 200))
+    } catch (error) {
+        return next(error)
+    }
+}
+
+const adminUpdateWorkerAppAccess = async (req, res, next) => {
+    try {
+        const { app_access_enabled, reason = null } = req.body || {}
+        if (typeof app_access_enabled !== 'boolean') {
+            return res.status(400).json(errorResponse('app_access_enabled boolean is required', 400))
+        }
+        const normalizedReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 256) : null
+        if (!app_access_enabled && !normalizedReason) {
+            return res.status(400).json(errorResponse('Please select a reason for disabling app access', 400))
+        }
+        const worker = await StaffModel.findOne({ _id: req.params.accId, delete: { $ne: true } }, 'uuid').lean()
+        if (!worker?.uuid) return res.status(404).json(errorResponse('Linked worker account not found', 404))
+
+        if (app_access_enabled) {
+            const verification = await staffServices.staffDataVerificationStatus(req.params.accId)
+            if ((verification?.percentage || 0) < 100) {
+                return res.status(400).json(
+                    errorResponse(
+                        `Complete 100% of the staff profile verification (currently ${verification?.percentage || 0}%) before enabling app access`,
+                        400
+                    )
+                )
+            }
+        }
+
+        const result = await centralAuthService.updateWorkerAppAccess({
+            workerUuid: worker.uuid,
+            appAccessEnabled: app_access_enabled,
+            reason: app_access_enabled ? null : normalizedReason,
+            actorId: req.user.worker_uuid || req.user.acc_id
+        })
+        return res.status(200).json(successResponse(
+            app_access_enabled ? 'Worker app access enabled' : 'Worker app access disabled',
+            {
+                auth_status: result.status,
+                app_access_enabled: result.app_access_enabled,
+                app_access_reason: app_access_enabled ? null : normalizedReason,
+                needs_activation: Boolean(result.needs_activation),
+                revoked_sessions_count: result.revoked_sessions_count
+            },
+            200
+        ))
+    } catch (error) {
+        return next(error)
     }
 }
 
@@ -654,59 +730,51 @@ const deleteStaffAccount = async (req, res, next) => {
             return res.status(409).json(errorResponse('Request query is missing', 409))
         }
 
-        // Find delete type
-        const works = await StaffWorksModel.findOne({ name: new ObjectId(acc_id) })
+        const staffData = await StaffModel.findOne({ _id: new ObjectId(acc_id), delete: { $ne: true } }).lean()
+        if (!staffData) {
+            return res.status(404).json(errorResponse('Invalid account Id', 404))
+        }
 
-        // if works : soft delete
-        if (works) {
+        const linkedWorkerUuid = staffData.uuid
+        if (!linkedWorkerUuid || !centralAuthService.isCentralAuthEnabled()) {
+            return res.status(503).json(errorResponse('Central Auth is required to disable workers', 503))
+        }
 
-            let obj = {
-                status: 'Resigned',
-                date: new Date(),
-                reason
-            }
+        // Disable in Central Auth first so all active Web & Android sessions are immediately revoked
+        await centralAuthService.updateWorkerAuthStatus({
+            workerUuid: linkedWorkerUuid,
+            status: 'DISABLED',
+            reason,
+            actorId: req.user?.worker_uuid || req.user?.acc_id || 'timetrack-admin'
+        })
 
-            const doDelete = await StaffModel.updateOne({ _id: new ObjectId(acc_id), delete: { $ne: true } },
-                {
-                    $set: {
-                        delete: true,
-                        deleteReason: obj,
-                        resign_date
-                    }
-                })
+        // Always soft-delete to preserve worker identity & audit trail across Alliance systems
+        const obj = {
+            status: 'Resigned',
+            date: new Date(),
+            reason
+        }
 
-            await StaffAccountModel.updateOne({ acc_id: new ObjectId(acc_id) }, {
+        const doDelete = await StaffModel.updateOne(
+            { _id: new ObjectId(acc_id), delete: { $ne: true } },
+            {
                 $set: {
-                    dropped_account: true
+                    delete: true,
+                    deleteReason: obj,
+                    resign_date
                 }
-            })
-
-            await DesignationModel.updateOne({ name: { $in: [new ObjectId(acc_id)] } }, {
-                $pull: { name: new ObjectId(acc_id) }
-            })
-
-            if (doDelete.modifiedCount <= 0) {
-                return res.status(404).json(errorResponse('Invalid account Id', 404))
             }
+        )
 
-            res.status(201).json(successResponse('Account soft deleted'))
+        await DesignationModel.updateOne({ name: { $in: [new ObjectId(acc_id)] } }, {
+            $pull: { name: new ObjectId(acc_id) }
+        })
+
+        if (doDelete.modifiedCount <= 0) {
+            return res.status(404).json(errorResponse('Invalid account Id', 404))
         }
 
-        // if not works : hard delete
-        if (!works) {
-
-            const doDelete = await StaffModel.deleteOne({ _id: new ObjectId(acc_id), delete: { $ne: true } })
-            await StaffAccountModel.deleteOne({ acc_id: new ObjectId(acc_id) })
-            await DesignationModel.updateOne({ name: { $in: [new ObjectId(acc_id)] } }, {
-                $pull: { name: new ObjectId(acc_id) }
-            })
-
-            if (doDelete.deletedCount <= 0) {
-                return res.status(404).json(errorResponse('Invalid account id', 404))
-            }
-
-            res.status(201).json(successResponse('Account hard deleted'))
-        }
+        return res.status(201).json(successResponse('Account disabled and soft deleted'))
 
     } catch (error) {
         next(error)
@@ -731,14 +799,7 @@ const updateSettings = async (req, res, next) => {
             }
         })
 
-        // Update in account data
-        await StaffAccountModel.updateOne({ acc_id: new ObjectId(acc_id) }, {
-            $set: {
-                allowed_origins: allowed_origins
-            }
-        })
-
-        if (!updateData.modifiedCount) {
+        if (!updateData.matchedCount) {
             return res.status(400).json(errorResponse('Invalid account Id', 400))
         }
 
@@ -799,16 +860,17 @@ const getStaffStatusByOrigin = async (req, res, next) => {
         origins = origins?.split(' ')
         const today = YYYYMMDDFormat(new Date())
 
-        const data = await StaffAccountModel.aggregate([
+        const data = await StaffModel.aggregate([
             {
                 $match: {
-                    allowed_origins: { $in: origins }
+                    delete: { $ne: true },
+                    origins_list: { $in: origins }
                 }
             },
             {
                 $lookup: {
                     from: 'staff_works_details',
-                    let: { dateField: today, accIdField: '$acc_id' },
+                    let: { dateField: today, accIdField: '$_id' },
                     pipeline: [
                         {
                             $match: {
@@ -827,7 +889,7 @@ const getStaffStatusByOrigin = async (req, res, next) => {
             {
                 $lookup: {
                     from: 'leave_application_list',
-                    let: { dateField: today, accIdField: '$acc_id' },
+                    let: { dateField: today, accIdField: '$_id' },
                     pipeline: [
                         {
                             $match: {
@@ -845,26 +907,18 @@ const getStaffStatusByOrigin = async (req, res, next) => {
             },
             {
                 $lookup: {
-                    from: "staff_datas",
-                    localField: 'acc_id',
-                    foreignField: '_id',
-                    as: 'staffData'
-                }
-            },
-            {
-                $lookup: {
                     from: "existing_designations",
-                    localField: 'staffData.designation',
+                    localField: 'designation',
                     foreignField: '_id',
                     as: 'designationData'
                 }
             },
             {
                 $project: {
-                    acc_id: 1,
-                    worker_uuid: 1,
-                    first_name: { $arrayElemAt: ['$staffData.first_name', 0] },
-                    last_name: { $arrayElemAt: ['$staffData.last_name', 0] },
+                    acc_id: '$_id',
+                    worker_uuid: '$uuid',
+                    first_name: 1,
+                    last_name: 1,
                     designation: { $arrayElemAt: ['$designationData.designation', 0] },
                     punch_list: { $arrayElemAt: ['$workData.punch_list', 0] },
                     leave_id: { $arrayElemAt: ['$leaveData.token_id', 0] },
@@ -944,16 +998,15 @@ const verifyAndAddProAccount = async (req, res, next) => {
         }
 
         const userData = await StaffModel.findOne({ _id: worker_id, delete: { $ne: true } })
-        const accountData = await StaffAccountModel.findOne({ acc_id: worker_id, dropped_account: { $ne: true } })
 
         //? Verify
         // id is correct
-        if (!userData || !accountData) {
+        if (!userData) {
             return res.status(404).json(errorResponse('Invalid worker id', 404))
         }
 
         // already pro account
-        if (accountData?.pro_account?.filter((a) => a?.origin === 'ttcr')?.[0]) {
+        if (userData.pro_account?.some((account) => account.origin === 'ttcr')) {
             return res.status(400).json(errorResponse('This is already pro account', 400))
         }
 
@@ -964,17 +1017,17 @@ const verifyAndAddProAccount = async (req, res, next) => {
             e_type: 'ok'
         }
 
-        // primary number checkup
-        if (!accountData?.primary_number?.verified) {
+        const centralInfo = userData.uuid ? await centralAuthService.getWorkerAuthDetails(userData.uuid) : null
+        if (!centralInfo || centralInfo.status !== 'ACTIVE' || !centralInfo.mobile_verified_at) {
             obj.primary_number = 'Primary number not verified'
         }
 
         // whatsapp number checkup
-        if (!userData?.whatsapp_number?.verified) {
-            obj.whatsapp_number = 'Whatsapp number not verified'
+        if (!whatsappRecipient(userData)) {
+            obj.whatsapp_number = 'No mobile number is verified on WhatsApp'
         }
         // write access checkup
-        if (!accountData?.allowed_origins?.includes('ttcr_stfAcc_write')) {
+        if (!userData.origins_list?.includes('ttcr_stfAcc_write')) {
             obj.s_write_access = 'No Staff account write access'
         }
         // primary number checkup
@@ -987,7 +1040,7 @@ const verifyAndAddProAccount = async (req, res, next) => {
         }
 
         // convert to pro account
-        await StaffAccountModel.updateOne({ acc_id: worker_id }, {
+        await StaffModel.updateOne({ _id: worker_id, delete: { $ne: true }, 'pro_account.origin': { $ne: 'ttcr' } }, {
             $push: {
                 pro_account: {
                     origin: 'ttcr',
@@ -1005,26 +1058,17 @@ const verifyAndAddProAccount = async (req, res, next) => {
 
 const getAllProAccounts = async (req, res, next) => {
     try {
-        const list = await StaffAccountModel.aggregate([
+        const list = await StaffModel.aggregate([
             {
                 $match: {
-                    $expr: {
-                        $gt: [{ $size: { $ifNull: ["$pro_account", []] } }, 0]
-                    }
-                }
-            },
-            {
-                $lookup: {
-                    from: 'staff_datas',
-                    localField: 'acc_id',
-                    foreignField: '_id',
-                    as: 'userData'
+                    delete: { $ne: true },
+                    'pro_account.0': { $exists: true }
                 }
             },
             {
                 $project: {
-                    acc_id: '$acc_id',
-                    full_name: { $concat: [{ $arrayElemAt: ['$userData.first_name', 0] }, " ", { $arrayElemAt: ['$userData.last_name', 0] }] },
+                    acc_id: '$_id',
+                    full_name: { $concat: ['$first_name', ' ', '$last_name'] },
                     pro_account: 1
                 }
             }
@@ -1045,7 +1089,7 @@ const deactivateProAccount = async (req, res, next) => {
         }
 
         // check pro account
-        const staff = await StaffAccountModel.findOne({ acc_id: worker_id })
+        const staff = await StaffModel.findById(worker_id)
         const pro = staff?.pro_account || []
 
         if (!pro?.filter((a) => a.origin === origin)?.[0]) {
@@ -1053,7 +1097,7 @@ const deactivateProAccount = async (req, res, next) => {
         }
 
         // deactivate
-        await StaffAccountModel.updateOne({ acc_id: worker_id }, {
+        await StaffModel.updateOne({ _id: worker_id }, {
             $pull: {
                 pro_account: { origin }
             }
@@ -1072,34 +1116,136 @@ const getStaffListOriginBase = async (req, res, next) => {
 
         const regexText = `^${origin_id}`
 
-        const staffList = await StaffAccountModel.aggregate([
+        const staffList = await StaffModel.aggregate([
             {
                 $match: {
-                    dropped_account: { $ne: true },
-                    allowed_origins: {
-                        $elemMatch: { $regex: regexText, $options: "i" }  // Case-insensitive match for "ttcr" at the start
+                    delete: { $ne: true },
+                    origins_list: {
+                        $elemMatch: { $regex: regexText, $options: "i" }  // Case-insensitive match for origin prefix
                     }
                 }
             },
             {
                 $lookup: {
-                    from: 'staff_datas',
-                    localField: 'acc_id',
+                    from: 'designations',
+                    localField: 'designation',
                     foreignField: '_id',
-                    as: 'staffDatas'
+                    as: 'designationData'
                 }
             },
             {
                 $project: {
-                    staff_id: '$acc_id',
-                    full_name: { $concat: [{ $arrayElemAt: ['$staffDatas.first_name', 0] }, ' ', { $arrayElemAt: ['$staffDatas.last_name', 0] }] },
-                    allowed_origins: 1
+                    staff_id: '$_id',
+                    sid: '$sid',
+                    full_name: { $concat: ['$first_name', ' ', '$last_name'] },
+                    designation: { $arrayElemAt: ['$designationData.designation', 0] },
+                    allowed_origins: '$origins_list'
                 }
             }
         ])
 
-        res.status(200).json(successResponse('Staff list base origin list', staffList, 201))
+        res.status(200).json(successResponse('Staff list base origin list', staffList, 200))
 
+    } catch (error) {
+        next(error)
+    }
+}
+
+const getAllStaffOriginsSummary = async (req, res, next) => {
+    try {
+        const staffList = await StaffModel.aggregate([
+            {
+                $match: {
+                    delete: { $ne: true }
+                }
+            },
+            {
+                $lookup: {
+                    from: 'designations',
+                    localField: 'designation',
+                    foreignField: '_id',
+                    as: 'designationData'
+                }
+            },
+            {
+                $project: {
+                    staff_id: '$_id',
+                    sid: '$sid',
+                    full_name: { $concat: ['$first_name', ' ', '$last_name'] },
+                    designation: { $arrayElemAt: ['$designationData.designation', 0] },
+                    allowed_origins: { $ifNull: ['$origins_list', []] }
+                }
+            },
+            {
+                $sort: { full_name: 1 }
+            }
+        ])
+
+        res.status(200).json(successResponse('All staff origins summary', staffList, 200))
+    } catch (error) {
+        next(error)
+    }
+}
+
+const updateStaffOriginAccess = async (req, res, next) => {
+    try {
+        const { origin_id, accId } = req.params
+        const { add_origins = [], remove_origins = [] } = req.body
+
+        if (!accId || !origin_id) {
+            return res.status(400).json(errorResponse('Account ID and origin ID are required', 400))
+        }
+
+        const caller = await StaffModel.findOne(
+            { _id: new ObjectId(req.user.acc_id), delete: { $ne: true } },
+            'origins_list'
+        ).lean()
+        const callerOrigins = Array.isArray(caller?.origins_list) ? caller.origins_list : []
+        const callerHasDvur = callerOrigins.some((key) => String(key || '').startsWith('dvur'))
+
+        const normalizedRemove = (Array.isArray(remove_origins) ? remove_origins : [])
+            .map((key) => String(key || '').trim())
+            .filter(Boolean)
+        const normalizedAdd = (Array.isArray(add_origins) ? add_origins : [])
+            .map((key) => String(key || '').trim())
+            .filter(Boolean)
+
+        const touchesDvur = origin_id === 'dvur' ||
+            normalizedRemove.some((key) => key.startsWith('dvur')) ||
+            normalizedAdd.some((key) => key.startsWith('dvur'))
+
+        if (touchesDvur && !callerHasDvur) {
+            return res.status(403).json(errorResponse('Developer access (dvur) is required to modify developer permissions', 403))
+        }
+
+        const staff = await StaffModel.findOne({ _id: new ObjectId(accId), delete: { $ne: true } })
+        if (!staff) {
+            return res.status(404).json(errorResponse('Staff account not found', 404))
+        }
+
+        const currentOrigins = Array.isArray(staff.origins_list) ? staff.origins_list : []
+        if (!callerHasDvur && currentOrigins.includes('dvur_backup_read') && String(staff._id) !== String(req.user?.acc_id)) {
+            return res.status(403).json(errorResponse('Cannot modify origin access for a developer account', 403))
+        }
+
+        const removeSet = new Set(
+            normalizedRemove.filter((key) => callerHasDvur || !key.startsWith('dvur'))
+        )
+        const addList = normalizedAdd.filter((key) => callerHasDvur || !key.startsWith('dvur'))
+
+        const nextSet = new Set(currentOrigins.filter((key) => !removeSet.has(key)))
+        addList.forEach((key) => nextSet.add(key))
+        const nextOrigins = Array.from(nextSet)
+
+        await StaffModel.updateOne(
+            { _id: new ObjectId(accId), delete: { $ne: true } },
+            { $set: { origins_list: nextOrigins } }
+        )
+
+        res.status(200).json(successResponse('Origin access updated', {
+            staff_id: staff._id,
+            allowed_origins: nextOrigins
+        }, 200))
     } catch (error) {
         next(error)
     }
@@ -1107,10 +1253,208 @@ const getStaffListOriginBase = async (req, res, next) => {
 
 
 
+const adminUpdateWorkerPrimaryMobile = async (req, res, next) => {
+    try {
+        const acc_id = req.params.accId
+        const { country_code = '91', mobile_number, reason = 'HR updated primary mobile number' } = req.body
+
+        if (!acc_id || !mobile_number || String(mobile_number).trim().length < 7) {
+            return res.status(409).json(errorResponse('Valid primary mobile number is required', 409))
+        }
+
+        const cleanCc = normalizeCountryCode(country_code, '91')
+        const cleanNumber = String(mobile_number).replace(/\D/g, '')
+
+        const userData = await StaffModel.findOne({ _id: acc_id, delete: { $ne: true } })
+        if (!userData) return res.status(404).json(errorResponse('Invalid account Id', 404))
+
+        if (
+            stripCountryCodePlus(userData._doc.secondary_number?.country_code) === cleanCc &&
+            userData._doc.secondary_number?.number === cleanNumber
+        ) {
+            return res.status(400).json(
+                errorResponse('The Primary and Secondary numbers cannot be the same.', 400)
+            )
+        }
+
+        const duplicateAccount = await StaffModel.findOne({
+            'primary_number.country_code': { $in: [cleanCc, `+${cleanCc}`] },
+            'primary_number.number': cleanNumber,
+            delete: { $ne: true }
+        })
+
+        if (duplicateAccount && String(duplicateAccount._id) !== String(acc_id)) {
+            return res.status(409).json(
+                errorResponse('This primary number is currently registered to another worker.', 409)
+            )
+        }
+
+        const linkedWorkerUuid = userData.uuid
+        if (!linkedWorkerUuid || !centralAuthService.isCentralAuthEnabled()) {
+            return res.status(503).json(errorResponse('Central Auth is required to update the primary number', 503))
+        }
+        const centralWorker = await centralAuthService.updateWorkerPrimaryMobile({
+            workerUuid: linkedWorkerUuid,
+            countryCode: cleanCc,
+            mobileNumber: cleanNumber,
+            revokeSessions: true,
+            reason,
+            actorId: req.user?.worker_uuid || req.user?.acc_id || 'timetrack-hr'
+        })
+
+        const updatedPrimary = centralWorker?.mobile_number && staffServices.resolvePrimaryNumber(userData.primary_number, centralWorker)
+        if (!updatedPrimary) return res.status(502).json(errorResponse('Central Auth did not confirm the mobile update', 502))
+        updatedPrimary.wa_verified = sameNumber(updatedPrimary, userData.primary_number)
+            ? whatsappVerification(userData, 'primary_number') : null
+        const result = await StaffModel.updateOne(
+            { _id: acc_id, delete: { $ne: true }, updatedAt: userData.updatedAt },
+            { $set: { primary_number: updatedPrimary } }
+        )
+        if (!result.matchedCount) {
+            return res.status(409).json(errorResponse('Worker data changed during the update. Retry to sync the primary number.', 409))
+        }
+
+        return res.status(200).json(
+            successResponse('Primary login mobile number updated', {
+                acc_id,
+                worker_uuid: linkedWorkerUuid,
+                primary_number: updatedPrimary
+            })
+        )
+    } catch (error) {
+        next(error)
+    }
+}
+
+const getProfileImageUploadUrls = async (req, res, next) => {
+    try {
+        const { accId } = req.params
+        const { content_type } = req.body || {}
+
+        if (!ObjectId.isValid(accId)) {
+            return res.status(400).json(errorResponse('Invalid account Id', 400))
+        }
+
+        const staff = await StaffModel.findOne({ _id: new ObjectId(accId) }, { _id: 1, uuid: 1, delete: 1 })
+        if (!staff) {
+            return res.status(404).json(errorResponse('Staff account not found', 404))
+        }
+        if (staff.delete) {
+            return res.status(400).json(errorResponse('Cannot update profile image for a resigned staff member', 400))
+        }
+        if (!staff.uuid) {
+            return res.status(400).json(errorResponse('Worker UUID is missing for this staff account', 400))
+        }
+
+        const result = await s3ProfileImageService.generateProfileImageUploadUrls({
+            staffUuid: staff.uuid,
+            contentType: content_type || 'image/webp'
+        })
+
+        return res.status(200).json(successResponse('Profile image upload URLs generated', result))
+    } catch (error) {
+        next(error)
+    }
+}
+
+const saveProfileImage = async (req, res, next) => {
+    try {
+        const { accId } = req.params
+        const { small, medium, full, original = null } = req.body || {}
+
+        if (!ObjectId.isValid(accId)) {
+            return res.status(400).json(errorResponse('Invalid account Id', 400))
+        }
+
+        if (!small || !medium || !full) {
+            return res.status(400).json(errorResponse('All image sizes (small, medium, full) are required', 400))
+        }
+
+        if (
+            !s3ProfileImageService.isValidProfileImageUrl(small) ||
+            !s3ProfileImageService.isValidProfileImageUrl(medium) ||
+            !s3ProfileImageService.isValidProfileImageUrl(full) ||
+            (original && !s3ProfileImageService.isValidProfileImageUrl(original))
+        ) {
+            return res.status(400).json(errorResponse('Invalid profile image URL for the configured S3 bucket', 400))
+        }
+
+        const staff = await StaffModel.findOne({ _id: new ObjectId(accId) }, { profile_image: 1, delete: 1 })
+        if (!staff) {
+            return res.status(404).json(errorResponse('Staff account not found', 404))
+        }
+        if (staff.delete) {
+            return res.status(400).json(errorResponse('Cannot update profile image for a resigned staff member', 400))
+        }
+
+        const previousProfileImage = staff.profile_image || null
+        const updatedAt = new Date()
+        const nextProfileImage = {
+            small,
+            medium,
+            full,
+            original: original || null,
+            updated_at: updatedAt
+        }
+
+        await StaffModel.updateOne(
+            { _id: new ObjectId(accId) },
+            { $set: { profile_image: nextProfileImage } }
+        )
+
+        if (previousProfileImage) {
+            s3ProfileImageService.deleteProfileImageObjects(previousProfileImage).catch(() => {})
+        }
+
+        // Only return watermarked variants to client; keep `original` confidential
+        return res.status(200).json(successResponse('Profile image updated', {
+            profile_image: {
+                small,
+                medium,
+                full,
+                updated_at: updatedAt
+            }
+        }))
+    } catch (error) {
+        next(error)
+    }
+}
+
+const deleteProfileImage = async (req, res, next) => {
+    try {
+        const { accId } = req.params
+
+        if (!ObjectId.isValid(accId)) {
+            return res.status(400).json(errorResponse('Invalid account Id', 400))
+        }
+
+        const staff = await StaffModel.findOne({ _id: new ObjectId(accId) }, { profile_image: 1 })
+        if (!staff) {
+            return res.status(404).json(errorResponse('Staff account not found', 404))
+        }
+
+        const previousProfileImage = staff.profile_image || null
+        await StaffModel.updateOne(
+            { _id: new ObjectId(accId) },
+            { $set: { profile_image: { small: null, medium: null, full: null, original: null, updated_at: null } } }
+        )
+
+        if (previousProfileImage) {
+            s3ProfileImageService.deleteProfileImageObjects(previousProfileImage).catch(() => {})
+        }
+
+        return res.status(200).json(successResponse('Profile image removed', { profile_image: null }))
+    } catch (error) {
+        next(error)
+    }
+}
+
 module.exports = {
     createAccount, getAllStaffs, deleteStaffAccount, getSingeStaffInfo, checkUserActive,
-    updateProfile, updateSettings, newPassword, getInitialAccountInfo, updateWorkerAddress, updateWorkerContact,
-    adminUpdateWorkerInfo, updateWorkerCommonData, removeWorkerContact, getStaffStatusByOrigin, getProfileDataVerification,
-    verifyAndAddProAccount, getAllProAccounts, deactivateProAccount, getStaffListOriginBase, getFilterWorkers
+    updateSettings, getInitialAccountInfo,
+    adminUpdateWorkerInfo, adminUpdateWorkerPrimaryMobile, adminUpdateWorkerMobileNumbers, adminUpdateWorkerRelative,
+    adminUpdateWorkerAppAccess, updateWorkerCommonData, getStaffStatusByOrigin, getProfileDataVerification,
+    verifyAndAddProAccount, getAllProAccounts, deactivateProAccount, getStaffListOriginBase, getAllStaffOriginsSummary, updateStaffOriginAccess, getFilterWorkers,
+    getProfileImageUploadUrls, saveProfileImage, deleteProfileImage
 
 }

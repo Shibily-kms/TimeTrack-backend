@@ -76,6 +76,48 @@ const staffSchema = new mongoose.Schema(
         //? V2 Changes
         //! V2 Delete
         origins_list: [String],
+        central_auth_linked_at: Date,
+        primary_number: {
+            country_code: String,
+            number: String,
+            verified: Date,
+            wa_verified: Date
+        },
+        relative_contact: {
+            type: {
+                type: String,
+                enum: ['primary', 'secondary'],
+                default: 'primary'
+            },
+            name: String,
+            relationship: String,
+            country_code: String,
+            number: String
+        },
+        relative_contacts: [{
+            type: {
+                type: String,
+                enum: ['primary', 'secondary'],
+                required: true
+            },
+            name: {
+                type: String,
+                required: true
+            },
+            relationship: String,
+            country_code: {
+                type: String,
+                required: true
+            },
+            number: {
+                type: String,
+                required: true
+            }
+        }],
+        pro_account: [{
+            origin: String,
+            assign_date: Date
+        }],
         contact2: {
             type: String
         }, // for delete
@@ -84,6 +126,7 @@ const staffSchema = new mongoose.Schema(
 
         //* V2 Add
         secondary_number: {
+            wa_verified: Date,
             country_code: {
                 type: String
             },
@@ -98,20 +141,7 @@ const staffSchema = new mongoose.Schema(
             }
         },
         official_number: {
-            country_code: {
-                type: String
-            },
-            number: {
-                type: String
-            },
-            sms: {
-                type: Date
-            },
-            verified: {
-                type: Date
-            }
-        },
-        whatsapp_number: {
+            wa_verified: Date,
             country_code: {
                 type: String
             },
@@ -139,11 +169,44 @@ const staffSchema = new mongoose.Schema(
         },
         blood_group: {
             type: String
+        },
+        email_address: {
+            mail: {
+                type: String
+            },
+            verified: {
+                type: Date
+            }
+        },
+        profile_image: {
+            small: {
+                type: String,
+                default: null
+            },
+            medium: {
+                type: String,
+                default: null
+            },
+            full: {
+                type: String,
+                default: null
+            },
+            original: {
+                type: String,
+                default: null
+            },
+            updated_at: {
+                type: Date,
+                default: null
+            }
         }
     },
     {
         timestamps: true
     })
+
+staffSchema.index({ uuid: 1 }, { unique: true })
+staffSchema.index({ 'primary_number.country_code': 1, 'primary_number.number': 1, delete: 1 })
 
 const StaffModel = mongoose.model('staff_data', staffSchema)
 module.exports = StaffModel

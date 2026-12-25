@@ -668,6 +668,7 @@ const generateMonthlyWorkReportSingleStaff = async (staff_id, this_month) => {
                     ]
                 },
                 designation: { $arrayElemAt: ['$designation.designation', 0] },
+                profile_image: { $arrayElemAt: ['$staff.profile_image', 0] },
                 monthly_salary: {
                     $ifNull: [
                         { $arrayElemAt: ['$staff.current_salary', 0] },
@@ -850,6 +851,7 @@ const generateMonthlyWorkReport = async (this_month) => {
                     ]
                 },
                 designation: { $arrayElemAt: ['$designation.designation', 0] },
+                profile_image: { $arrayElemAt: ['$staff.profile_image', 0] },
                 monthly_salary: {
                     $ifNull: [
                         { $arrayElemAt: ['$staff.current_salary', 0] },
@@ -966,6 +968,7 @@ const monthlyWorkReport = async (req, res) => {
                             ]
                         },
                         designation: { $arrayElemAt: ['$designation.designation', 0] },
+                profile_image: { $arrayElemAt: ['$staff.profile_image', 0] },
                         date: 1,
                         staffId: 1,
                         working_days: 1,
@@ -1029,6 +1032,7 @@ const monthlyWorkReport = async (req, res) => {
                             ]
                         },
                         designation: { $arrayElemAt: ['$designation.designation', 0] },
+                profile_image: { $arrayElemAt: ['$staff.profile_image', 0] },
                         date: 1,
                         staffId: 1,
                         working_days: 1,

@@ -21,10 +21,11 @@ function createRandomOTP(sting_length, addition = "") {
 
 // const Id HELPER
 const findLastNumber = async (access_label) => {
-    const purifierAdminData = await AdminModel.findOne({ access_key: "Staff" })
-    const newNumber = purifierAdminData?.[access_label] + 1 || 1
+    const adminData = await AdminModel.findOne({ access_key: "Staff" })
+    const currentNumber = Number(adminData?.[access_label]) || 0
+    const newNumber = currentNumber + 1
     await AdminModel.updateOne({ access_key: "Staff" },
-        { $set: { [access_label]: Number(newNumber) } },
+        { $set: { [access_label]: newNumber } },
         { upsert: true }
     )
 
