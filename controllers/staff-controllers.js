@@ -351,6 +351,8 @@ const sanitizeProfileImage = (profileImage) => {
     }
 }
 
+const { getWorkerAppUpdatePolicy } = require('../helpers/app-version-helper')
+
 const getInitialAccountInfo = async (req, res, next) => {
     try {
         const acc_id = req.query.accId || req.user.acc_id
@@ -381,7 +383,8 @@ const getInitialAccountInfo = async (req, res, next) => {
             pro_account: userInfo.pro_account || [],
             profile_status: profileCompletionData?.percentage || 0,
             phone_verification: profileCompletionData?.phone_verification || null,
-            profile_image: sanitizeProfileImage(userInfo._doc.profile_image)
+            profile_image: sanitizeProfileImage(userInfo._doc.profile_image),
+            app_update: getWorkerAppUpdatePolicy()
         }
 
         res.status(201).json(successResponse('Account initial info', responseObj))
