@@ -6,6 +6,7 @@ const StaffModel = require('../models/staff-model')
 const QrGenModel = require('../models/qr-generator-list')
 const LeaveAppModel = require('../models/leave-letter-model')
 const { YYYYMMDDFormat } = require('../helpers/dateUtils')
+const { getHolidays } = require('../helpers/holidays-helper')
 const { successResponse, errorResponse } = require('../helpers/response-helper')
 
 
@@ -1413,11 +1414,27 @@ const changeWorkTime = async (req, res, next) => {
 
 
 
+const getConfiguredHolidays = async (req, res, next) => {
+    try {
+        const yearParam = req.query.year ? String(req.query.year).trim() : null
+        if (yearParam && !/^\d{4}$/.test(yearParam)) {
+            return res.status(400).json(errorResponse('Enter a valid 4-digit year', 400))
+        }
+        const holidays = getHolidays(yearParam)
+        return res.status(200).json(successResponse('Holidays list', {
+            year: yearParam ? Number(yearParam) : null,
+            holidays
+        }, 200))
+    } catch (error) {
+        return next(error)
+    }
+}
+
 module.exports = {
     getLatestPunchDetails, doOfflineRecollection, inToWork, outFromWork,
     analyzeWorkData, doAutoPunchOut, generateMonthlyWorkReport, monthlyWorkReport,
     updateMonthlyWorkReport, getSingleSalaryReport, punchWithQrCode, getStaffDayInfoForCalendar,
-
+    getConfiguredHolidays,
 
     changeWorkTime, analyzeWorkDataAdmin
 

@@ -6,6 +6,7 @@ const StaffModal = require("../models/staff-model")
 const { doAutoPunchOut } = require('../controllers/staff-work-controller')
 const { generateMonthlyWorkReport } = require('../controllers/staff-work-controller');
 const { autoWhatsappMessageToStaff } = require('../services/staffServices');
+const { registerNotificationSchedulers } = require('../services/notification_scheduler');
 
 
 const schedulerFunction = async () => {
@@ -68,6 +69,10 @@ const schedulerFunction = async () => {
         });
 
         //! Daily At 10 AM  ---------------- END
+
+        //* Notification Schedulers (Shift, To-Do, Birthday, Anniversary) ---- START
+        registerNotificationSchedulers();
+        //! Notification Schedulers ---- END
 
 
 
