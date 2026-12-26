@@ -8,6 +8,7 @@ const communicationService = require('../services/communication_services');
 const StaffModel = require('../models/staff-model');
 const { whatsappRecipient } = require('../services/staffContacts')
 const { leaveDateTextFormate, findLeaveLetterStatus } = require('../helpers/formate-utils');
+const { sendWorkerNotification } = require('../services/notification_service');
 
 
 const getAllForUser = async (req, res, next) => {
@@ -524,6 +525,26 @@ const approveLeaveApplication = async (req, res, next) => {
             })
         }
 
+        if (staffData?.uuid) {
+            const leaveStatusLabel = findLeaveLetterStatus(leaveData?.requested_days, days);
+            const leaveDatesText = leaveDateTextFormate(days);
+            setImmediate(() => {
+                sendWorkerNotification({
+                    workerUuids: [staffData.uuid],
+                    notificationId: `leave_approved:${leaveData._id}`,
+                    category: 'attendance',
+                    subType: 'leave_approved',
+                    title: `Leave ${leaveStatusLabel || 'Approved'}`,
+                    body: `Your leave request (${leaveData?.token_id || ''}) for ${leaveDatesText} has been approved.`,
+                    route: 'leave',
+                    targetId: String(leaveData._id),
+                    actorType: 'STAFF',
+                    actorId: req.user?.worker_uuid || req.user?.acc_id || null,
+                    data: { leave_id: String(leaveData._id), token_id: leaveData?.token_id || '', status: 'Approved' },
+                });
+            });
+        }
+
         res.status(201).json(successResponse('Approved'))
 
     } catch (error) {
@@ -586,6 +607,24 @@ const rejectLeaveApplication = async (req, res, next) => {
 
         }
 
+
+        if (staffData?.uuid) {
+            setImmediate(() => {
+                sendWorkerNotification({
+                    workerUuids: [staffData.uuid],
+                    notificationId: `leave_rejected:${leaveData._id}`,
+                    category: 'attendance',
+                    subType: 'leave_rejected',
+                    title: 'Leave Rejected',
+                    body: `Your leave request (${leaveData?.token_id || ''}) has been rejected. Tap to view details.`,
+                    route: 'leave',
+                    targetId: String(leaveData._id),
+                    actorType: 'STAFF',
+                    actorId: req.user?.worker_uuid || req.user?.acc_id || null,
+                    data: { leave_id: String(leaveData._id), token_id: leaveData?.token_id || '', status: 'Rejected' },
+                });
+            });
+        }
 
         res.status(201).json(successResponse('Rejected'))
 
@@ -775,8 +814,59 @@ const dailyLeaveReport = async (req, res, next) => {
 }
 
 
+const getSingleLeaveForUser = async (req, res, next) => {
+    try {
+        const leaveId = req.params.id;
+        if (!ObjectId.isValid(leaveId)) {
+            return res.status(400).json(errorResponse('Invalid leave id', 400));
+        }
+        const rows = await LeaveAppModel.aggregate([
+            {
+                $match: {
+                    _id: new ObjectId(leaveId),
+                    staff_id: new ObjectId(req.user.acc_id),
+                }
+            },
+            {
+                $lookup: {
+                    from: 'staff_datas',
+                    localField: 'action_by',
+                    foreignField: '_id',
+                    as: 'action_by_info'
+                }
+            },
+            {
+                $project: {
+                    token_id: 1,
+                    leave_status: 1,
+                    reg_date_time: 1,
+                    requested_days: 1,
+                    approved_days: 1,
+                    leave_reason: 1,
+                    comment: 1,
+                    action_date_time: 1,
+                    self_action: 1,
+                    action_by: {
+                        $concat: [
+                            { $ifNull: [{ $arrayElemAt: ['$action_by_info.first_name', 0] }, ''] },
+                            ' ',
+                            { $ifNull: [{ $arrayElemAt: ['$action_by_info.last_name', 0] }, ''] }
+                        ]
+                    }
+                }
+            }
+        ]);
+        if (!rows.length) {
+            return res.status(404).json(errorResponse('Leave request not found', 404));
+        }
+        return res.status(200).json(successResponse('Leave letter details', rows[0], 200));
+    } catch (error) {
+        return next(error);
+    }
+}
+
 module.exports = {
-    applyLeave, getAllForUser, cancelLeaveApplication, getAllForAdmin, totalMonthLeave,
+    applyLeave, getAllForUser, getSingleLeaveForUser, cancelLeaveApplication, getAllForAdmin, totalMonthLeave,
     approveLeaveApplication, rejectLeaveApplication, leaveLetterList, leaveLetterListAdmin,
     cancelLeaveApplicationAdmin, dailyLeaveReport
 }

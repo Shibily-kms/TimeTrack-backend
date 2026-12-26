@@ -12,6 +12,17 @@ const { MOBILE_FIELDS, sameNumber, whatsappVerification, whatsappRecipient } = r
 const centralAuthService = require('../services/central_auth_services');
 const { findLastNumber } = require('../helpers/id-helper');
 const s3ProfileImageService = require('../services/s3ProfileImageService');
+const { sendWorkerNotification } = require('../services/notification_service');
+
+const SHIFT_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+const normalizeOptionalShiftTime = (value) => {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    const clean = String(value).trim();
+    if (!clean) return null;
+    if (!SHIFT_TIME_PATTERN.test(clean)) return false;
+    return clean;
+};
 
 const stripCountryCodePlus = (cc, fallback = '') => {
     const clean = String(cc || fallback).trim().replace(/^\++/, '').replace(/\D/g, '')
@@ -117,6 +128,8 @@ const checkUserActive = async (req, res, next) => {
             status: user._doc.delete ? 'Left' : 'Active',
             punch_type: user._doc.punch_type,
             auto_punch_out: user._doc.auto_punch_out,
+            shift_start_time: user._doc.shift_start_time || null,
+            shift_end_time: user._doc.shift_end_time || null,
             origins_list: user._doc.origins_list,
         }
 
@@ -183,6 +196,8 @@ const getSingeStaffInfo = async (req, res, next) => {
             responseData.balance_CF = userData._doc.balance_CF
             responseData.punch_type = userData._doc.punch_type
             responseData.auto_punch_out = userData._doc.auto_punch_out
+            responseData.shift_start_time = userData._doc.shift_start_time || null
+            responseData.shift_end_time = userData._doc.shift_end_time || null
             responseData.join_date = userData._doc.join_date
             responseData.work_mode = userData._doc.work_mode
             responseData.e_type = userData._doc.e_type
@@ -373,11 +388,14 @@ const getInitialAccountInfo = async (req, res, next) => {
             first_name: userInfo._doc.first_name,
             last_name: userInfo._doc.last_name,
             dob: userInfo._doc.dob,
+            join_date: userInfo._doc.join_date || null,
             sid: userInfo._doc.sid,
             designation: userInfo._doc.designation.designation,
             designation_id: userInfo._doc.designation._id,
             punch_type: userInfo._doc.punch_type,
             auto_punch_out: userInfo._doc.auto_punch_out || null,
+            shift_start_time: userInfo._doc.shift_start_time || null,
+            shift_end_time: userInfo._doc.shift_end_time || null,
             delete: userInfo._doc.delete || false,
             allowed_origins: userInfo.origins_list || [],
             pro_account: userInfo.pro_account || [],
@@ -605,6 +623,22 @@ const adminUpdateWorkerInfo = async (req, res, next) => {
             })
         }
 
+        if (contactUpdates.email_address && staff.uuid) {
+            setImmediate(() => {
+                sendWorkerNotification({
+                    workerUuids: [staff.uuid],
+                    category: 'security',
+                    subType: 'contact_changed',
+                    title: 'Email address updated',
+                    body: 'An administrator updated your email address. Please review it in your profile.',
+                    route: 'profile_email',
+                    targetId: String(staff._id),
+                    actorType: 'STAFF',
+                    actorId: req.user?.worker_uuid || req.user?.acc_id || null,
+                });
+            });
+        }
+
         res.status(201).json(successResponse('Profile updated', contactUpdates))
 
     } catch (error) {
@@ -634,6 +668,25 @@ const adminUpdateWorkerMobileNumbers = async (req, res, next) => {
             const result = await StaffModel.updateOne({ ...filter, updatedAt: staff.updatedAt }, { $set: changes })
             if (!result.matchedCount) {
                 return res.status(409).json(errorResponse('Worker details changed. Reload and try again.', 409))
+            }
+            if (staff.uuid) {
+                const changedLabels = Object.keys(changes).map((key) =>
+                    key === 'secondary_number' ? 'secondary number' : 'official number'
+                );
+                const labelText = changedLabels.join(' and ');
+                setImmediate(() => {
+                    sendWorkerNotification({
+                        workerUuids: [staff.uuid],
+                        category: 'security',
+                        subType: 'contact_changed',
+                        title: 'Contact number updated',
+                        body: `An administrator updated your ${labelText}. Please open your profile to verify it.`,
+                        route: 'profile_contacts',
+                        targetId: String(staff._id),
+                        actorType: 'STAFF',
+                        actorId: req.user?.worker_uuid || req.user?.acc_id || null,
+                    });
+                });
             }
         }
         return res.status(200).json(successResponse('Mobile numbers updated', changes, 200))
@@ -786,20 +839,30 @@ const deleteStaffAccount = async (req, res, next) => {
 
 const updateSettings = async (req, res, next) => {
     try {
-        const { punch_type, auto_punch_out, allowed_origins } = req.body
+        const { punch_type, auto_punch_out, allowed_origins, shift_start_time, shift_end_time } = req.body
         const acc_id = req.params.accId
 
         if (!punch_type) {
             return res.status(409).json(errorResponse('Request body is missing', 409))
         }
 
+        const parsedShiftStart = normalizeOptionalShiftTime(shift_start_time)
+        const parsedShiftEnd = normalizeOptionalShiftTime(shift_end_time)
+        if (parsedShiftStart === false || parsedShiftEnd === false) {
+            return res.status(400).json(errorResponse('Shift times must use 24-hour HH:mm format', 400))
+        }
+
+        const setFields = {
+            punch_type,
+            auto_punch_out: punch_type !== 'scanner' ? auto_punch_out : null,
+            origins_list: allowed_origins
+        }
+        if (parsedShiftStart !== undefined) setFields.shift_start_time = parsedShiftStart
+        if (parsedShiftEnd !== undefined) setFields.shift_end_time = parsedShiftEnd
+
         // Update in Data
         const updateData = await StaffModel.updateOne({ _id: new ObjectId(acc_id), delete: { $ne: true } }, {
-            $set: {
-                punch_type,
-                auto_punch_out: punch_type !== 'scanner' ? auto_punch_out : null,
-                origins_list: allowed_origins
-            }
+            $set: setFields
         })
 
         if (!updateData.matchedCount) {

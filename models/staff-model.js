@@ -63,6 +63,14 @@ const staffSchema = new mongoose.Schema(
             default: 'software'
         },
         auto_punch_out: String,
+        shift_start_time: {
+            type: String,
+            default: null
+        },
+        shift_end_time: {
+            type: String,
+            default: null
+        },
         delete: {
             type: Boolean,
             default: false
