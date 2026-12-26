@@ -21,6 +21,9 @@ router.get('/report/punch', verifyToken, staffWorkController.analyzeWorkData)
 // Calendar
 router.get('/report/semi-calender/days', verifyToken, staffWorkController.getStaffDayInfoForCalendar) // User
 
+// Holidays (configured in TT API .env HOLIDAYS array)
+router.get('/holidays', verifyToken, staffWorkController.getConfiguredHolidays)
+
 
 
 

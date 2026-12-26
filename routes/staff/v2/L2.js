@@ -9,6 +9,7 @@ router.post('/apply', verifyToken, l2Controller.applyLeave)
 
 // Get Leave letters
 router.get('/leaves', verifyToken, l2Controller.leaveLetterList)
+router.get('/leaves/:id', verifyToken, l2Controller.getSingleLeaveForUser)
 router.get('/staff/total-leave', verifyToken, l2Controller.totalMonthLeave)  
 
 // Actions
