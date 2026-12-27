@@ -25,6 +25,14 @@ const getLatestPunchDetails = async (req, res, next) => {
     }
 }
 
+const parseHour = (value) => {
+    if (typeof value !== 'string') return null
+    const match = value.trim().match(/^(\d{1,2}):(\d{2})/)
+    if (!match) return null
+    const hour = Number(match[1])
+    return Number.isFinite(hour) && hour >= 0 && hour <= 23 ? hour : null
+}
+
 const getStaffDayInfoForCalendar = async (req, res, next) => {
     try {
         const acc_id = req.user.acc_id
@@ -62,16 +70,59 @@ const getStaffDayInfoForCalendar = async (req, res, next) => {
                     _id: 0,
                     date: { $arrayElemAt: ["$approved_days", 0] },
                     lt: { $arrayElemAt: ["$approved_days", 1] },
+                    start: { $arrayElemAt: ["$approved_days", 2] },
+                    end: { $arrayElemAt: ["$approved_days", 3] },
                     absent: { $literal: "ok" }
                 }
             }
         ])
 
-        let result = {}
+        const merged = new Map()
+        const ensureEntry = (date) => {
+            if (!merged.has(date)) {
+                merged.set(date, { worked: false, leaveTotal: 0, fnLeave: false, anLeave: false })
+            }
+            return merged.get(date)
+        }
 
-        const arr = [...absences, ...attendance].map((day) => {
-            result[day.date] = [day.absent ? 0 : 1, day.lt ? Number(day.lt) : 0]
-        })
+        for (const day of attendance) {
+            if (!day?.date) continue
+            ensureEntry(day.date).worked = true
+        }
+
+        for (const day of absences) {
+            if (!day?.date) continue
+            const entry = ensureEntry(day.date)
+            const fraction = Number(day.lt) || 0
+            entry.leaveTotal = Math.min(1, entry.leaveTotal + fraction)
+            if (fraction >= 1 || entry.leaveTotal >= 1) {
+                entry.fnLeave = true
+                entry.anLeave = true
+            } else if (fraction > 0) {
+                const startHour = parseHour(day.start)
+                const endHour = parseHour(day.end)
+                if (startHour !== null && startHour >= 12) {
+                    entry.anLeave = true
+                } else if (startHour !== null || (endHour !== null && endHour <= 14)) {
+                    entry.fnLeave = true
+                } else {
+                    entry.fnLeave = true
+                }
+            }
+        }
+
+        const result = {}
+        for (const [date, entry] of merged.entries()) {
+            const fn = entry.fnLeave ? 'L' : (entry.worked ? 'P' : '')
+            const an = entry.anLeave ? 'L' : (entry.worked ? 'P' : '')
+            // Backward compatible: [workedFlag, leaveFraction, fnStatus, anStatus]
+            result[date] = [
+                entry.worked ? 1 : 0,
+                entry.leaveTotal,
+                fn,
+                an
+            ]
+        }
 
         res.status(201).json(successResponse('Work data for calendar', result))
 

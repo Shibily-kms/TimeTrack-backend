@@ -69,12 +69,34 @@ function ordinalSuffix(num) {
     }
 }
 
-function shouldSendPunchOutReminder({ staff, todayStr, minutesOfDay, hasOpenPunch, holidayRaw = process.env.HOLIDAYS }) {
-    if (!staff?.uuid || !hasOpenPunch) return false;
-    if (isHoliday(todayStr, holidayRaw)) return false;
+function formatHourMinute12Hour(hour, minute) {
+    const h = Number(hour);
+    const m = Number(minute);
+    if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) return '';
+    const period = h >= 12 ? 'PM' : 'AM';
+    const hour12 = h % 12 === 0 ? 12 : h % 12;
+    return `${hour12}:${String(m).padStart(2, '0')} ${period}`;
+}
+
+function formatTime12Hour(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    const match = raw.trim().match(HHMM_PATTERN);
+    if (!match) return raw.trim();
+    return formatHourMinute12Hour(Number(match[1]), Number(match[2]));
+}
+
+function getPunchOutReminderStage({ staff, todayStr, minutesOfDay, hasOpenPunch, holidayRaw = process.env.HOLIDAYS }) {
+    if (!staff?.uuid || !hasOpenPunch) return null;
+    if (isHoliday(todayStr, holidayRaw)) return null;
     const endMinutes = parseHHmmToMinutes(staff.shift_end_time);
-    if (endMinutes === null) return false;
-    return minutesOfDay >= endMinutes && minutesOfDay < endMinutes + 30;
+    if (endMinutes === null) return null;
+    if (minutesOfDay >= endMinutes + 5 && minutesOfDay < endMinutes + 30) return '5m';
+    if (minutesOfDay >= endMinutes + 30 && minutesOfDay < endMinutes + 60) return '30m';
+    return null;
+}
+
+function shouldSendPunchOutReminder(args) {
+    return Boolean(getPunchOutReminderStage(args));
 }
 
 function shouldSendPunchInReminder({
@@ -143,105 +165,174 @@ function buildDailyTodoDigest(workerUuid, tasks, todayStr) {
     };
 }
 
+const STAFF_CACHE_TTL_MS = 15 * 60 * 1000;
+let cachedStaffList = [];
+let cachedStaffAt = 0;
+
+function clearStaffCache() {
+    cachedStaffList = [];
+    cachedStaffAt = 0;
+}
+
+async function getActiveStaffCached(nowMs = Date.now()) {
+    if (cachedStaffList.length > 0 && nowMs - cachedStaffAt < STAFF_CACHE_TTL_MS) {
+        return cachedStaffList;
+    }
+    const staffList = await StaffModel.find(
+        { delete: { $ne: true }, uuid: { $ne: null } },
+        { _id: 1, uuid: 1, first_name: 1, last_name: 1, shift_start_time: 1, shift_end_time: 1 }
+    ).lean();
+    cachedStaffList = staffList;
+    cachedStaffAt = nowMs;
+    return staffList;
+}
+
 const dispatchedKeysMemory = new Set();
 let memoryDateStr = '';
 
-function markAndShouldDispatch(key, todayStr) {
+function syncDispatchMemoryDate(todayStr) {
     if (memoryDateStr !== todayStr) {
         dispatchedKeysMemory.clear();
         memoryDateStr = todayStr;
     }
+}
+
+function hasDispatched(key, todayStr) {
+    syncDispatchMemoryDate(todayStr);
+    return dispatchedKeysMemory.has(key);
+}
+
+function markAndShouldDispatch(key, todayStr) {
+    syncDispatchMemoryDate(todayStr);
     if (dispatchedKeysMemory.has(key)) return false;
     dispatchedKeysMemory.add(key);
     return true;
+}
+
+function findShiftReminderCandidates(staffList, todayStr, minutesOfDay, holidayRaw = process.env.HOLIDAYS) {
+    if (isHoliday(todayStr, holidayRaw)) {
+        return { punchOutCandidates: [], punchInCandidates: [] };
+    }
+    const punchOutCandidates = [];
+    const punchInCandidates = [];
+    for (const staff of staffList) {
+        if (!staff?.uuid) continue;
+        const endMinutes = parseHHmmToMinutes(staff.shift_end_time);
+        if (endMinutes !== null) {
+            const stage = minutesOfDay >= endMinutes + 5 && minutesOfDay < endMinutes + 30
+                ? '5m'
+                : minutesOfDay >= endMinutes + 30 && minutesOfDay < endMinutes + 60
+                    ? '30m'
+                    : null;
+            if (stage && !hasDispatched(`punch_out:${staff.uuid}:${todayStr}:${stage}`, todayStr)) {
+                punchOutCandidates.push({ staff, stage });
+            }
+        }
+        const startMinutes = parseHHmmToMinutes(staff.shift_start_time);
+        if (startMinutes !== null) {
+            const triggerAt = startMinutes + 30;
+            if (minutesOfDay >= triggerAt && minutesOfDay < triggerAt + 30) {
+                if (!hasDispatched(`punch_in:${staff.uuid}:${todayStr}`, todayStr)) {
+                    punchInCandidates.push({ staff });
+                }
+            }
+        }
+    }
+    return { punchOutCandidates, punchInCandidates };
 }
 
 async function runShiftAndTimedTodoTick(now = new Date()) {
     const ist = getIstParts(now);
     const todayStr = ist.dateStr;
 
-    const staffList = await StaffModel.find(
-        { delete: { $ne: true }, uuid: { $ne: null } },
-        { _id: 1, uuid: 1, first_name: 1, last_name: 1, shift_start_time: 1, shift_end_time: 1 }
-    ).lean();
+    const staffList = await getActiveStaffCached(now.getTime());
     if (!staffList.length) return;
 
     const staffById = new Map(staffList.map((s) => [String(s._id), s]));
 
-    // 1.b & 1.c — Shift reminders ONLY if today is NOT in HOLIDAYS env array
-    if (!isHoliday(todayStr)) {
-        const shiftStaff = staffList.filter(
-            (s) => parseHHmmToMinutes(s.shift_start_time) !== null || parseHHmmToMinutes(s.shift_end_time) !== null
-        );
-        if (shiftStaff.length > 0) {
-            const ids = shiftStaff.map((s) => s._id);
-            const [todayWorks, approvedLeaves] = await Promise.all([
-                StaffWorksModel.find(
-                    { name: { $in: ids }, date: todayStr },
-                    { name: 1, punch_list: 1 }
-                ).lean(),
-                LeaveAppModel.find(
+    // Early exit: only query StaffWorks / LeaveApp for staff currently inside a reminder window.
+    const { punchOutCandidates, punchInCandidates } = findShiftReminderCandidates(
+        staffList,
+        todayStr,
+        ist.minutesOfDay
+    );
+
+    if (punchOutCandidates.length > 0 || punchInCandidates.length > 0) {
+        const candidateIdSet = new Set([
+            ...punchOutCandidates.map((c) => c.staff._id),
+            ...punchInCandidates.map((c) => c.staff._id),
+        ]);
+        const workIds = Array.from(candidateIdSet);
+        const leaveIds = punchInCandidates.map((c) => c.staff._id);
+
+        const [todayWorks, approvedLeaves] = await Promise.all([
+            StaffWorksModel.find(
+                { name: { $in: workIds }, date: todayStr },
+                { name: 1, punch_list: 1 }
+            ).lean(),
+            leaveIds.length > 0
+                ? LeaveAppModel.find(
                     {
-                        staff_id: { $in: ids },
+                        staff_id: { $in: leaveIds },
                         leave_status: 'Approved',
                         approved_days: { $elemMatch: { $elemMatch: { $eq: todayStr } } },
                     },
                     { staff_id: 1 }
-                ).lean(),
-            ]);
+                ).lean()
+                : Promise.resolve([]),
+        ]);
 
-            const workByStaffId = new Map(todayWorks.map((w) => [String(w.name), w]));
-            const approvedLeaveSet = new Set(approvedLeaves.map((l) => String(l.staff_id)));
+        const workByStaffId = new Map(todayWorks.map((w) => [String(w.name), w]));
+        const approvedLeaveSet = new Set(approvedLeaves.map((l) => String(l.staff_id)));
 
-            for (const staff of shiftStaff) {
-                const sid = String(staff._id);
-                const work = workByStaffId.get(sid);
-                const punches = Array.isArray(work?.punch_list) ? work.punch_list : [];
-                const hasAnyPunchToday = punches.length > 0;
-                const hasOpenPunch = punches.some((p) => p && !p.out);
-                const hasApprovedLeaveToday = approvedLeaveSet.has(sid);
+        for (const { staff, stage } of punchOutCandidates) {
+            const work = workByStaffId.get(String(staff._id));
+            const punches = Array.isArray(work?.punch_list) ? work.punch_list : [];
+            const hasOpenPunch = punches.some((p) => p && !p.out);
+            if (!hasOpenPunch) continue;
 
-                if (shouldSendPunchOutReminder({ staff, todayStr, minutesOfDay: ist.minutesOfDay, hasOpenPunch })) {
-                    const notificationId = `punch_out:${staff.uuid}:${todayStr}`;
-                    if (markAndShouldDispatch(notificationId, todayStr)) {
-                        await sendWorkerNotification({
-                            workerUuids: [staff.uuid],
-                            notificationId,
-                            category: 'attendance',
-                            subType: 'punch_out_reminder',
-                            title: 'Reminder: Punch out',
-                            body: `Your shift ended at ${staff.shift_end_time}, and you haven't punched out yet.`,
-                            route: 'home',
-                        });
-                    }
-                }
+            const notificationId = `punch_out:${staff.uuid}:${todayStr}:${stage}`;
+            if (!markAndShouldDispatch(notificationId, todayStr)) continue;
+            const shiftEnd12h = formatTime12Hour(staff.shift_end_time);
+            const body = stage === '30m'
+                ? `It's been 30 minutes since your shift ended at ${shiftEnd12h}. Please remember to punch out.`
+                : `Your shift ended at ${shiftEnd12h}, and you haven't punched out yet.`;
+            await sendWorkerNotification({
+                workerUuids: [staff.uuid],
+                notificationId,
+                category: 'attendance',
+                subType: 'punch_out_reminder',
+                title: 'Reminder: Punch out',
+                body,
+                route: 'home',
+            });
+        }
 
-                if (shouldSendPunchInReminder({
-                    staff,
-                    todayStr,
-                    minutesOfDay: ist.minutesOfDay,
-                    hasAnyPunchToday,
-                    hasApprovedLeaveToday,
-                })) {
-                    const notificationId = `punch_in:${staff.uuid}:${todayStr}`;
-                    if (markAndShouldDispatch(notificationId, todayStr)) {
-                        await sendWorkerNotification({
-                            workerUuids: [staff.uuid],
-                            notificationId,
-                            category: 'attendance',
-                            subType: 'punch_in_reminder',
-                            title: 'Reminder: Punch in',
-                            body: `Your shift started at ${staff.shift_start_time}. Please punch in if you are working today.`,
-                            route: 'home',
-                        });
-                    }
-                }
-            }
+        for (const { staff } of punchInCandidates) {
+            const sid = String(staff._id);
+            const work = workByStaffId.get(sid);
+            const punches = Array.isArray(work?.punch_list) ? work.punch_list : [];
+            const hasAnyPunchToday = punches.length > 0;
+            const hasApprovedLeaveToday = approvedLeaveSet.has(sid);
+            if (hasAnyPunchToday || hasApprovedLeaveToday) continue;
+
+            const notificationId = `punch_in:${staff.uuid}:${todayStr}`;
+            if (!markAndShouldDispatch(notificationId, todayStr)) continue;
+            const shiftStart12h = formatTime12Hour(staff.shift_start_time);
+            await sendWorkerNotification({
+                workerUuids: [staff.uuid],
+                notificationId,
+                category: 'attendance',
+                subType: 'punch_in_reminder',
+                title: 'Reminder: Punch in',
+                body: `Your shift started at ${shiftStart12h}. Please punch in if you are working today.`,
+                route: 'home',
+            });
         }
     }
 
-    // 2.b — Timed To-Do reminders (30 minutes before due_date)
-    const windowStart = new Date(now.getTime() + 29 * 60 * 1000);
+    // 2.b — Timed To-Do reminders (25–31 min lookahead covers 5-minute smart cron ticks with zero misses)
+    const windowStart = new Date(now.getTime() + 25 * 60 * 1000);
     const windowEnd = new Date(now.getTime() + 31 * 60 * 1000);
     const timedTodos = await TodoModel.find(
         {
@@ -257,8 +348,9 @@ async function runShiftAndTimedTodoTick(now = new Date()) {
         const staff = staffById.get(String(task.assigned_to));
         if (!staff?.uuid) continue;
         const dueIst = getIstParts(new Date(task.due_date));
-        const timeLabel = `${String(dueIst.hour).padStart(2, '0')}:${String(dueIst.minute).padStart(2, '0')}`;
-        const notificationId = `todo_timed:${task._id}:${dueIst.dateStr}T${timeLabel}`;
+        const timeKey24 = `${String(dueIst.hour).padStart(2, '0')}:${String(dueIst.minute).padStart(2, '0')}`;
+        const timeLabel = formatHourMinute12Hour(dueIst.hour, dueIst.minute);
+        const notificationId = `todo_timed:${task._id}:${dueIst.dateStr}T${timeKey24}`;
         if (!markAndShouldDispatch(notificationId, todayStr)) continue;
         await sendWorkerNotification({
             workerUuids: [staff.uuid],
@@ -332,8 +424,8 @@ async function runBirthdayAndAnniversaryPush(now = new Date()) {
 let minuteTickBusy = false;
 
 function registerNotificationSchedulers() {
-    // Shift punch-in/punch-out reminders & timed To-Do reminders (every minute in IST)
-    cron.schedule('0 * * * * *', async () => {
+    // Smart 5-minute cron in IST (80% fewer ticks, early-exit when no staff are in reminder windows)
+    cron.schedule('0 */5 * * * *', async () => {
         if (minuteTickBusy) return;
         minuteTickBusy = true;
         try {
@@ -377,8 +469,13 @@ module.exports = {
     IST_TIMEZONE,
     getIstParts,
     parseHHmmToMinutes,
+    formatHourMinute12Hour,
+    formatTime12Hour,
+    getPunchOutReminderStage,
     shouldSendPunchOutReminder,
     shouldSendPunchInReminder,
+    findShiftReminderCandidates,
+    clearStaffCache,
     buildBirthdayNotification,
     buildAnniversaryNotification,
     buildDailyTodoDigest,

@@ -67,5 +67,7 @@ const todoSchema = new mongoose.Schema(
         timestamps: true
     })
 
+todoSchema.index({ status: 1, is_daily: 1, due_date: 1 });
+
 const TodoModel = mongoose.model('todos', todoSchema)
 module.exports = TodoModel
