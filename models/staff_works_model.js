@@ -31,5 +31,7 @@ const staffWorksSchema = new mongoose.Schema(
         timestamps: true
     })
 
+staffWorksSchema.index({ date: 1, name: 1 })
+
 const StaffWorksModel = mongoose.model('staff_works_detail', staffWorksSchema)
 module.exports = StaffWorksModel

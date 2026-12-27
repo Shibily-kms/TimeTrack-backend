@@ -45,5 +45,7 @@ const leaveLetterSchema = new mongoose.Schema(
         timestamps: true
     })
 
+leaveLetterSchema.index({ leave_status: 1, staff_id: 1 });
+
 const LeaveAppModel = mongoose.model('leave_application_list', leaveLetterSchema, 'leave_application_list')
 module.exports = LeaveAppModel
